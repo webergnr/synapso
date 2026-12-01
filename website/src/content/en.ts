@@ -246,8 +246,18 @@ export const en = {
       { href: 'https://github.com/webergnr/synapso/blob/main/LICENSE', text: 'License' },
       { href: 'https://github.com/webergnr/synapso/blob/main/NOTICE', text: 'Notice' },
     ],
+    llm: 'For LLMs',
     license: 'Open source · Apache-2.0',
     fonts: 'Set in Archivo, JetBrains Mono and Excalifont (SIL OFL 1.1).',
+  },
+
+  // /llm: the agent reference; its text is content/llm.md
+  llm: {
+    title: 'Synapso for LLMs and coding agents',
+    description:
+      'How an LLM or coding agent creates and edits Synapso notes and canvases: the vault, the Markdown, the full JSON Canvas schema, layout rules and ready-to-copy diagrams.',
+    home: '← Synapso',
+    plain: 'llms.txt (plain text)',
   },
 } as const;
 

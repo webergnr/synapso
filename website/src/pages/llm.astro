@@ -1,0 +1,107 @@
+---
+// /llm: the reference for LLMs and coding agents, rendered from llm.md at
+// build time (no client script). /llms.txt serves the same file as text.
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import { Content } from '../content/llm.md';
+import { en as copy } from '../content/en';
+
+const t = copy.llm;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+---
+
+<Base copy={copy} title={t.title} description={t.description} path="llm">
+  <header class="top wrap">
+    <a href={base} class="label">{t.home}</a>
+    <a href={`${base}llms.txt`} class="label">{t.plain}</a>
+  </header>
+  <main class="wrap">
+    <article class="doc">
+      <Content />
+    </article>
+  </main>
+  <Footer copy={copy} />
+</Base>
+
+<style>
+  .top {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--sp-4);
+    padding-block: var(--sp-5);
+  }
+  .top a { text-decoration: none; }
+  .top a:hover { color: var(--ink); }
+
+  .doc {
+    max-width: 88ch;
+    padding-block: var(--sp-5) var(--sp-9);
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+  .doc :global(h1) {
+    font-family: var(--f-display);
+    font-size: clamp(2rem, 5vw, 3rem);
+    font-weight: 640;
+    font-stretch: 112%;
+    line-height: 1.05;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    margin-bottom: var(--sp-5);
+  }
+  .doc :global(h2) {
+    font-family: var(--f-display);
+    font-size: var(--fs-h3);
+    font-weight: 640;
+    color: var(--ink);
+    margin-top: var(--sp-8);
+    padding-top: var(--sp-4);
+    border-top: 1px solid var(--line);
+  }
+  .doc :global(h3) {
+    font-family: var(--f-mono);
+    font-size: var(--fs-mono);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--ink);
+    margin-top: var(--sp-6);
+  }
+  .doc :global(:is(p, ul, ol, table, pre)) { margin-top: var(--sp-4); }
+  .doc :global(ul) { list-style: disc; padding-left: 1.4em; }
+  .doc :global(ol) { list-style: decimal; padding-left: 1.6em; }
+  .doc :global(li + li) { margin-top: var(--sp-1); }
+  .doc :global(strong) { color: var(--ink); font-weight: 600; }
+  .doc :global(a) { color: var(--accent); text-underline-offset: 0.2em; }
+  .doc :global(:not(pre) > code) {
+    font-size: 0.86em;
+    padding: 0.05em 0.3em;
+    background: var(--surface-inset);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-1);
+    color: var(--ink);
+  }
+  /* wide content scrolls inside its own box, never the page */
+  .doc :global(pre) {
+    overflow-x: auto;
+    padding: var(--sp-4);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-1);
+    font-size: var(--fs-mono);
+    line-height: 1.55;
+    overflow-wrap: normal;
+  }
+  .doc :global(table) {
+    display: block;
+    overflow-x: auto;
+    border-collapse: collapse;
+    font-size: var(--fs-small);
+    overflow-wrap: normal;
+  }
+  .doc :global(:is(th, td)) {
+    text-align: left;
+    vertical-align: top;
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+  }
+  .doc :global(th) { color: var(--ink); font-weight: 600; }
+</style>

@@ -12,7 +12,7 @@ Needs Node 22.23.4 or newer (24 is what `.nvmrc` pins and CI uses).
 cd website
 npm ci
 npm run dev        # http://localhost:4321, live reload
-npm test           # the release-asset matcher (node --test)
+npm test           # the release-asset matcher and the /llm canvas examples (node --test)
 npm run check      # astro check: types and template diagnostics
 npm run build      # static site in dist/
 npm run preview    # serve dist/ to look at the real build
@@ -108,6 +108,7 @@ npm run preview`, open `/og` at 1200 × 630 and save the screenshot over
 website/
   src/
     content/en.ts           every string on the page
+    content/llm.md          the agent reference: /llm renders it, /llms.txt serves it as text
     lib/releases.ts         GitHub release → what each platform offers
     lib/downloads-html.ts   the platform cards, for the build and the browser
     styles/site.css         site tokens and base styles, on top of the app's

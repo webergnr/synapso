@@ -6,6 +6,7 @@ import type { Copy } from '../content/en';
 interface Props { copy: Copy }
 const { copy } = Astro.props;
 const t = copy.footer;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 ---
 
 <footer class="ft">
@@ -17,6 +18,7 @@ const t = copy.footer;
     <nav aria-label={t.label}>
       <ul>
         {t.links.map((l) => <li><a href={l.href} rel="noopener">{l.text}</a></li>)}
+        <li><a href={`${base}llm`}>{t.llm}</a></li>
       </ul>
     </nav>
     <p class="fine">{t.license}<span class="sep" aria-hidden="true">·</span>{t.fonts}</p>
