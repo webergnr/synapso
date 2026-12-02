@@ -201,7 +201,8 @@ impl Component for NotePane {
         // which re-scroll the pin's settle timer belongs to: only the latest
         // lets go
         let mut pin_gen = use_state(|| 0u64);
-        // each fenced block's sideways scroll, by its place among the blocks
+        // each fenced block's and table's sideways scroll, by its place
+        // among them (`sideways_blocks`)
         let mut code_x = use_state(std::collections::HashMap::<usize, f32>::new);
         // the block under the pointer: its scrollbar shows, as the app's do
         let code_hover = use_state(|| None::<usize>);
@@ -598,31 +599,45 @@ impl Component for NotePane {
                 .map(|i| ed.get_visible_selection(EditorLine::Paragraph(i)))
                 .collect()
         };
-        // a code line wider than the sheet scrolls sideways with its block
-        // (CB-001), and the caret pulls its block along when it moved past
-        // an edge. A scroll the wheel made stays until the caret moves.
-        let code_w = *width.read() - PAD_LEFT - PAD_RIGHT - 2. * CODE_PAD;
-        let blocks = code_blocks(&kinds);
-        let mut wide = std::collections::HashMap::<usize, f32>::new();
-        for (line, block) in lines.iter().zip(&blocks) {
+        // a code line or table row wider than the sheet scrolls sideways
+        // with its block (CB-001), and the caret pulls its block along when
+        // it moved past an edge. A scroll the wheel made stays until the
+        // caret moves.
+        let sheet_w = *width.read() - PAD_LEFT - PAD_RIGHT;
+        let blocks = sideways_blocks(&kinds);
+        // each block's widest line, and the window it shows through. A
+        // table's folded cells can need more than its widest row
+        let mut wide = std::collections::HashMap::<usize, (f32, f32)>::new();
+        let mut tables = std::collections::HashMap::<usize, Vec<&str>>::new();
+        for ((line, block), kind) in lines.iter().zip(&blocks).zip(&kinds) {
             if let Some(b) = block {
-                let w = wide.entry(*b).or_default();
-                *w = w.max(cells(line) as f32 * advance(12.));
+                let table = matches!(kind, Kind::Table | Kind::TableRule);
+                let pad = if table { TABLE_PAD } else { CODE_PAD };
+                let w = wide.entry(*b).or_insert((0., sheet_w - 2. * pad));
+                w.0 = w.0.max(cells(line) as f32 * advance(12.));
+                if table {
+                    tables.entry(*b).or_default().push(line);
+                }
             }
         }
-        // how far each block that doesn't fit scrolls
-        let room: std::collections::HashMap<usize, f32> = wide
+        for (b, rows) in tables {
+            if let Some(w) = wide.get_mut(&b) {
+                w.0 = w.0.max(folded_width(&rows));
+            }
+        }
+        // how far each block that doesn't fit scrolls, and its window
+        let room: std::collections::HashMap<usize, (f32, f32)> = wide
             .into_iter()
-            .filter_map(|(b, w)| sideways_max(w, code_w).map(|max| (b, max)))
+            .filter_map(|(b, (w, win))| sideways_max(w, win).map(|max| (b, (max, win))))
             .collect();
         if followed.get() != Some((cursor_row, cursor_col)) {
             followed.set(Some((cursor_row, cursor_col)));
             if let (Some(Some(b)), Some(line)) = (blocks.get(cursor_row), lines.get(cursor_row))
-                && let Some(max) = room.get(b)
+                && let Some((max, win)) = room.get(b)
             {
                 let x = cells(&line[..byte_at(line, cursor_col)]) as f32 * advance(12.);
                 let off = code_x.peek().get(b).copied().unwrap_or(0.).min(*max);
-                let to = reveal(off, x, code_w).clamp(0., *max);
+                let to = reveal(off, x, *win).clamp(0., *max);
                 if to != off {
                     code_x.write().insert(*b, to);
                 }
@@ -632,12 +647,12 @@ impl Component for NotePane {
             .iter()
             .map(|b| {
                 let b = (*b)?;
-                let max = *room.get(&b)?;
+                let (max, win) = *room.get(&b)?;
                 Some(Sideways {
                     block: b,
                     offset: code_x.read().get(&b).copied().unwrap_or(0.).min(max),
                     max,
-                    width: code_w + max,
+                    width: win + max,
                     hovered: *code_hover.read() == Some(b),
                 })
             })
@@ -1353,10 +1368,11 @@ struct Sheet {
     code_hover: State<Option<usize>>,
 }
 
-/// A fenced block wider than the sheet: its lines scroll sideways together.
+/// A fenced block or a table wider than the sheet: its lines scroll
+/// sideways together.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Sideways {
-    /// Its place among the note's blocks, the key of its offset.
+    /// Its place among the note's blocks and tables, the key of its offset.
     block: usize,
     /// How far it is scrolled, and how far it goes.
     offset: f32,
@@ -1376,21 +1392,64 @@ fn code_margin() -> f32 {
     4. * advance(12.)
 }
 
-/// Which fenced block each line is in, counted from the top: a block keeps
-/// its sideways scroll while lines come and go around it.
-fn code_blocks(kinds: &[Kind]) -> Vec<Option<usize>> {
+/// A table row's padding on each side, and a folded cell's.
+const TABLE_PAD: f32 = 10.;
+
+/// Which fenced block or table each line is in, counted from the top in one
+/// sequence, so a fence's key is never a table's: a block keeps its
+/// sideways scroll while lines come and go around it.
+fn sideways_blocks(kinds: &[Kind]) -> Vec<Option<usize>> {
     let mut n = 0usize;
+    let mut prev = Kind::Blank;
     kinds
         .iter()
-        .map(|k| match k {
-            Kind::FenceOpen => {
-                n += 1;
-                Some(n - 1)
-            }
-            Kind::Code | Kind::FenceClose => Some(n.saturating_sub(1)),
-            _ => None,
+        .map(|k| {
+            let b = match k {
+                Kind::FenceOpen => {
+                    n += 1;
+                    Some(n - 1)
+                }
+                Kind::Code | Kind::FenceClose => Some(n.saturating_sub(1)),
+                Kind::Table | Kind::TableRule => {
+                    if !matches!(prev, Kind::Table | Kind::TableRule) {
+                        n += 1;
+                    }
+                    Some(n - 1)
+                }
+                _ => None,
+            };
+            prev = *k;
+            b
         })
         .collect()
+}
+
+/// How wide a folded table's cells must be laid out for none to be cut:
+/// its columns share the row by their widest cell plus two
+/// (`rich::table_row`), so the column with the least room per share sets
+/// it. Counted in mono columns, over rather than under, as `cells` is.
+fn folded_width(rows: &[&str]) -> f32 {
+    // per column: its share, and its widest text in mono columns
+    let mut cols: Vec<(usize, usize)> = Vec::new();
+    for row in rows.iter().filter(|r| !rich::is_table_rule(r)) {
+        for (k, cell) in rich::cells(row).iter().enumerate() {
+            if cols.len() <= k {
+                cols.push((0, 0));
+            }
+            cols[k] = (
+                cols[k].0.max(cell.chars().count()),
+                cols[k].1.max(cells(cell)),
+            );
+        }
+    }
+    let shares: usize = cols.iter().map(|(w, _)| w + 2).sum();
+    cols.iter()
+        .filter(|(_, text)| *text > 0)
+        .map(|(w, text)| {
+            let need = *text as f32 * advance(12.) + 2. * TABLE_PAD;
+            need * shares as f32 / (w + 2) as f32
+        })
+        .fold(0., f32::max)
 }
 
 /// The mono columns a code line takes: one per character, two for the wide
@@ -2429,9 +2488,9 @@ impl Component for SheetLine {
             )
             .spans_iter(spans.into_iter());
         // chips, washes and dashed underlines go behind the text. A code
-        // line of a wide block is laid out at all its block scrolls, and
-        // slid by the block's offset: a press maps on the slid layout, so
-        // it lands on the character under the pointer
+        // line or table row of a wide block is laid out at all its block
+        // scrolls, and slid by the block's offset: a press maps on the slid
+        // layout, so it lands on the character under the pointer
         let sideways = self.sideways;
         let para = rect()
             .width(sideways.map_or(Size::fill(), |s| Size::px(s.width)))
@@ -2441,8 +2500,51 @@ impl Component for SheetLine {
             .background(rich::painter(holder.read().clone(), decos))
             .child(para);
 
-        // the rows around the line: what makes a line look like its block
-        let row = rect().width(Size::fill());
+        // the rows around the line: what makes a line look like its block.
+        // A wide block's rows take the wheel's sideways turns, and show its
+        // bar while the pointer is over them
+        let mut code_x = self.code_x;
+        let mut hover = self.code_hover;
+        let row = rect().width(Size::fill()).maybe(sideways.is_some(), |row| {
+            row.on_pointer_move(move |_| {
+                hover.set_if_modified(sideways.map(|s| s.block));
+            })
+            .on_pointer_leave(move |_| hover.set_if_modified(None))
+            .on_wheel(move |e: Event<WheelEventData>| {
+                let Some(s) = sideways else { return };
+                let shift = crate::app::shift_held();
+                let d = sideways_delta(e.delta_x, e.delta_y, shift);
+                let off = code_x.peek().get(&s.block).copied().unwrap_or(0.);
+                let to = (off.min(s.max) - d).clamp(0., s.max);
+                if to != off {
+                    code_x.write().insert(s.block, to);
+                }
+                // ⇧ makes it sideways: the sheet must not read
+                // it as its own (it swaps it back to vertical)
+                if shift {
+                    e.stop_propagation();
+                }
+            })
+        });
+        // a thin bar under the block's last row, while the pointer is over
+        // it: where the window sits in all the block scrolls
+        let bar = |last: bool| {
+            sideways.filter(|s| last && s.hovered).map(|s| {
+                let w = s.width - s.max;
+                rect()
+                    .position(Position::new_absolute().left(0.).bottom(2.))
+                    .layer(Layer::Relative(1))
+                    .width(Size::px(w))
+                    .child(
+                        rect()
+                            .margin((0., 0., 0., s.offset * w / s.width))
+                            .width(Size::px(w * w / s.width))
+                            .height(Size::px(3.))
+                            .corner_radius(1.5)
+                            .background(c().border_strong),
+                    )
+            })
+        };
         match kind {
             Kind::Heading(l) => row
                 .padding((
@@ -2561,47 +2663,7 @@ impl Component for SheetLine {
                 } else {
                     String::new()
                 };
-                let mut code_x = self.code_x;
-                let mut hover = self.code_hover;
-                // a thin bar under the block, while the pointer is over it:
-                // where the window sits in all the block scrolls
-                let bar = sideways.filter(|s| last && s.hovered).map(|s| {
-                    let w = s.width - s.max;
-                    rect()
-                        .position(Position::new_absolute().left(0.).bottom(2.))
-                        .layer(Layer::Relative(1))
-                        .width(Size::px(w))
-                        .child(
-                            rect()
-                                .margin((0., 0., 0., s.offset * w / s.width))
-                                .width(Size::px(w * w / s.width))
-                                .height(Size::px(3.))
-                                .corner_radius(1.5)
-                                .background(c().border_strong),
-                        )
-                });
                 row.background(c().surface_inset)
-                    .maybe(sideways.is_some(), |row| {
-                        row.on_pointer_move(move |_| {
-                            hover.set_if_modified(sideways.map(|s| s.block));
-                        })
-                        .on_pointer_leave(move |_| hover.set_if_modified(None))
-                        .on_wheel(move |e: Event<WheelEventData>| {
-                            let Some(s) = sideways else { return };
-                            let shift = crate::app::shift_held();
-                            let d = sideways_delta(e.delta_x, e.delta_y, shift);
-                            let off = code_x.peek().get(&s.block).copied().unwrap_or(0.);
-                            let to = (off.min(s.max) - d).clamp(0., s.max);
-                            if to != off {
-                                code_x.write().insert(s.block, to);
-                            }
-                            // ⇧ makes it sideways: the sheet must not read
-                            // it as its own (it swaps it back to vertical)
-                            if shift {
-                                e.stop_propagation();
-                            }
-                        })
-                    })
                     .border(Border::new().fill(c().border_subtle).width(sides))
                     .corner_radius({
                         let (t, b) = (if first { r } else { 0. }, if last { r } else { 0. });
@@ -2615,7 +2677,7 @@ impl Component for SheetLine {
                     })))
                     .overflow(Overflow::Clip)
                     .child(para)
-                    .maybe_child(bar)
+                    .maybe_child(bar(last))
                     .maybe_child((!lang.is_empty()).then(|| {
                         label()
                             .position(Position::new_absolute().right(10.).top(2.))
@@ -2686,10 +2748,16 @@ impl Component for SheetLine {
                     // ⚠️ an absolute child still gives its height to the row's
                     // flow content ("fill" came out 3px), and it starts inside
                     // the 4px top padding: size it to the row and lift it by the
-                    // padding so the cells centre in the whole row
+                    // padding so the cells centre in the whole row. A wide
+                    // table's cells are laid out at all it scrolls, and slid
+                    // with its text
                     rect()
-                        .position(Position::new_absolute().left(0.).top(-4.))
-                        .width(Size::fill())
+                        .position(
+                            Position::new_absolute()
+                                .left(-sideways.map_or(0., |s| s.offset))
+                                .top(-4.),
+                        )
+                        .width(sideways.map_or(Size::fill(), |s| Size::px(s.width)))
                         .height(Size::px(TABLE_ROW))
                         .horizontal()
                         .content(Content::Flex)
@@ -2699,7 +2767,7 @@ impl Component for SheetLine {
                                 .width(Size::flex((*w + 2) as f32))
                                 .height(Size::fill())
                                 .main_align(Alignment::Center)
-                                .padding((0., 10.))
+                                .padding((0., TABLE_PAD))
                                 .child(
                                     label()
                                         .width(Size::fill())
@@ -2739,10 +2807,11 @@ impl Component for SheetLine {
                         (false, true) => (0., 0., r, r),
                         _ => (0., 0., 0., 0.),
                     })
-                    .padding((4., 10., 0., 10.))
+                    .padding((4., TABLE_PAD, 0., TABLE_PAD))
                     .overflow(Overflow::Clip)
                     .child(para)
                     .maybe_child(cells)
+                    .maybe_child(bar(t.last))
             }
             Kind::TableRule if !revealed => row
                 .height(Size::px(1.))
@@ -2756,7 +2825,8 @@ impl Component for SheetLine {
                     right: 1.,
                     ..Default::default()
                 }))
-                .padding((4., 10., 0., 10.))
+                .padding((4., TABLE_PAD, 0., TABLE_PAD))
+                .overflow(Overflow::Clip)
                 .child(para),
             Kind::Image => {
                 let (_, src) = synapso_core::doc::image_line(line.trim()).unwrap_or_default();
@@ -4082,6 +4152,206 @@ pub(crate) mod find_tests {
         settle(&mut r);
         let (after, _) = laid_out(&r, "short");
         assert_eq!(after, before);
+    }
+
+    /// Where the label that shows exactly `text` is laid out: a folded
+    /// table's cell.
+    fn label_at(r: &TestingRunner, text: &str) -> Area {
+        r.find(|node, el| {
+            let l = Label::try_downcast(el)?;
+            (l.text == text).then(|| node.layout().area)
+        })
+        .unwrap_or_else(|| panic!("no label shows {text:?}"))
+    }
+
+    /// A table whose body row holds a cell of 299 columns (the long code
+    /// line, trimmed as a cell is): the cell, the raw row, the note.
+    fn long_table() -> (String, String, String) {
+        let long = "012345678 ".repeat(30).trim_end().to_string();
+        let row = format!("| k | {long} |");
+        let note = format!("intro\n| col | text |\n|---|---|\n{row}\nafter");
+        (long, row, note)
+    }
+
+    #[test]
+    fn the_caret_stays_in_view_on_a_long_table_row() {
+        let (_, row, note) = long_table();
+        let (mut r, app, _file) = pane("table-caret", &note);
+        // onto the long row, then its end
+        for _ in 0..3 {
+            key(
+                &mut r,
+                Key::Named(NamedKey::ArrowDown),
+                Code::ArrowDown,
+                NONE,
+            );
+        }
+        cmd_arrow(&mut r, NamedKey::ArrowRight);
+        let n = row.chars().count();
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (3, n));
+        let (area, w) = laid_out(&r, &row);
+        let caret_x = area.min_x() + w;
+        assert!(
+            caret_x > PAD_LEFT && caret_x < 1200. - PAD_RIGHT,
+            "the caret at the row's end is on screen: x {caret_x}"
+        );
+        // ⌘← brings the start back, with the rest of the table
+        cmd_arrow(&mut r, NamedKey::ArrowLeft);
+        let (area, _) = laid_out(&r, &row);
+        let (header, _) = laid_out(&r, "| col | text |");
+        assert_eq!(area.min_x(), header.min_x(), "the table moves as one");
+        assert!(area.min_x() > PAD_LEFT, "column 0 is on screen again");
+    }
+
+    #[test]
+    fn a_sideways_swipe_scrolls_the_whole_table_and_clicks_still_land() {
+        let (_, row, note) = long_table();
+        let (mut r, app, _file) = pane("table-swipe", &note);
+        // the caret on the long row, which shows it as typed: a press maps
+        // on that text (a folded row's cells are labels over it)
+        for _ in 0..3 {
+            key(
+                &mut r,
+                Key::Named(NamedKey::ArrowDown),
+                Code::ArrowDown,
+                NONE,
+            );
+        }
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (3, 0));
+        let (start, _) = laid_out(&r, &row);
+        let (header0, _) = laid_out(&r, "| col | text |");
+        let (rule0, _) = laid_out(&r, "|---|---|");
+        let cell0 = label_at(&r, "text");
+        let y = start.center().y;
+        r.scroll(((start.min_x() + 100.) as f64, y as f64), (-200., 0.));
+        settle(&mut r);
+        let (moved, _) = laid_out(&r, &row);
+        assert_eq!(moved.min_x(), start.min_x() - 200.);
+        let (header, _) = laid_out(&r, "| col | text |");
+        let (rule, _) = laid_out(&r, "|---|---|");
+        assert_eq!(
+            header.min_x(),
+            header0.min_x() - 200.,
+            "its rows move together"
+        );
+        assert_eq!(rule.min_x(), rule0.min_x() - 200.);
+        assert_eq!(
+            label_at(&r, "text").min_x(),
+            cell0.min_x() - 200.,
+            "and so do its folded cells"
+        );
+        // a click on what is now under the pointer: column 50 of the row
+        let at = start.min_x() + 50. * advance(12.) + 1. - 200.;
+        r.click_cursor((at as f64, y as f64));
+        settle(&mut r);
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (3, 50));
+        // the outer sheet did not scroll down for a sideways swipe
+        assert_eq!(moved.min_y(), start.min_y());
+    }
+
+    #[test]
+    fn a_table_that_fits_does_not_move() {
+        let (mut r, _app, _file) = pane(
+            "table-fits",
+            "intro\n| a | b |\n|---|---|\n| c | d |\nafter",
+        );
+        let (before, _) = laid_out(&r, "| c | d |");
+        let (c0, d0) = (label_at(&r, "c"), label_at(&r, "d"));
+        // its folded columns still fill the sheet: the last cell ends a
+        // cell's and a row's padding inside it
+        assert_eq!(d0.max_x(), 1200. - PAD_RIGHT - 20., "{d0:?}");
+        r.scroll(
+            ((before.min_x() + 10.) as f64, before.center().y as f64),
+            (-200., 0.),
+        );
+        settle(&mut r);
+        let (after, _) = laid_out(&r, "| c | d |");
+        assert_eq!(after, before);
+        assert_eq!((label_at(&r, "c"), label_at(&r, "d")), (c0, d0));
+    }
+
+    #[test]
+    fn a_long_folded_cell_is_not_cut_when_its_table_scrolls() {
+        let (long, _, note) = long_table();
+        let (r, app, _file) = pane("table-cell", &note);
+        assert_eq!(app.caret.peek().row, 0, "the table is folded");
+        let need = |text: &str| cells(text) as f32 * advance(12.);
+        let cell = label_at(&r, &long);
+        assert!(
+            cell.width() >= need(&long),
+            "the long cell has all its width: {} of {}",
+            cell.width(),
+            need(&long)
+        );
+        // the narrow column is not squeezed out by it
+        assert!(label_at(&r, "k").width() >= need("k"));
+        assert!(label_at(&r, "col").width() >= need("col"));
+    }
+
+    #[test]
+    fn fences_and_tables_scroll_apart() {
+        let (code, _) = long_code();
+        let (_, row, table) = long_table();
+        let note = format!("```\n{code}\n```\n{table}");
+        let (mut r, _app, _file) = pane("table-fence", &note);
+        let (code0, _) = laid_out(&r, &code);
+        let (row0, _) = laid_out(&r, &row);
+        r.scroll(
+            ((row0.min_x() + 100.) as f64, row0.center().y as f64),
+            (-200., 0.),
+        );
+        settle(&mut r);
+        assert_eq!(laid_out(&r, &row).0.min_x(), row0.min_x() - 200.);
+        assert_eq!(laid_out(&r, &code).0, code0, "the fence stays put");
+        r.scroll(
+            ((code0.min_x() + 100.) as f64, code0.center().y as f64),
+            (-100., 0.),
+        );
+        settle(&mut r);
+        assert_eq!(laid_out(&r, &code).0.min_x(), code0.min_x() - 100.);
+        assert_eq!(
+            laid_out(&r, &row).0.min_x(),
+            row0.min_x() - 200.,
+            "the table keeps its own offset"
+        );
+    }
+
+    #[test]
+    fn table_scroll_arithmetic() {
+        use Kind::*;
+        // fences and tables count in one sequence; a blank line ends a table
+        assert_eq!(
+            sideways_blocks(&[
+                Para, FenceOpen, Code, FenceClose, Table, TableRule, Table, Blank, Table, Table,
+                FenceOpen, FenceClose,
+            ]),
+            vec![
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                Some(2),
+                Some(2),
+                Some(3),
+                Some(3),
+            ]
+        );
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        // columns share the row by widest cell + 2: the one with the least
+        // room per share sets the width, its text plus a cell's padding
+        let w = folded_width(&["| a | bb |", "|---|---|", "| ccc | d |"]);
+        assert!(near(w, (2. * advance(12.) + 20.) * 9. / 4.), "{w}");
+        assert!(w * 5. / 9. >= 3. * advance(12.) + 20.);
+        // an empty column has nothing to cut; wide characters count two
+        assert!(near(
+            folded_width(&["| | x |", "| | y |"]),
+            (advance(12.) + 20.) * 5. / 3.
+        ));
+        assert!(near(folded_width(&["| 日本 |"]), 4. * advance(12.) + 20.));
     }
 
     /// Two notes, `a.md` open, the pane showing whichever `app.note` names
