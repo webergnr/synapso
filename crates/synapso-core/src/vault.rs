@@ -62,8 +62,9 @@ pub fn set_root(path: &Path) -> io::Result<PathBuf> {
 ///
 /// ⚠️ `$SYNAPSO_CONFIG` overrides it. Without that hook a test of "the app
 /// remembers the folder you picked" would write over the real one on the
-/// machine running the test.
-fn config_dir() -> PathBuf {
+/// machine running the test. The shell also keeps the open window's port
+/// here (`cli.rs`), so a build pointed elsewhere is a window of its own.
+pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("SYNAPSO_CONFIG") {
         return PathBuf::from(dir);
     }

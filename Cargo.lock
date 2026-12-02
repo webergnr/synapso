@@ -3818,6 +3818,7 @@ dependencies = [
 name = "synapso"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "freya",
  "freya-engine",
  "freya-testing",

@@ -3772,7 +3772,7 @@ mod fmt_menu_tests {
 /// ⌘F driven headless: the note pane alone over a one-note vault, keys in,
 /// the file out.
 #[cfg(test)]
-mod find_tests {
+pub(crate) mod find_tests {
     use std::{cell::Cell, collections::HashSet, path::Path, rc::Rc, time::Duration};
 
     use freya_testing::prelude::*;
@@ -3784,7 +3784,7 @@ mod find_tests {
     };
 
     /// The shell's state as `main.rs` starts it, over `root`, the note open.
-    fn shell(root: &Path) -> App {
+    pub(crate) fn shell(root: &Path) -> App {
         App {
             graph: State::create(GraphState {
                 focus: "a.md".into(),

@@ -50,13 +50,25 @@ On Windows and Linux every `⌘` below is `Ctrl`, and the app spells it that way
 cargo run --release                     # vault in ~/Synapso, or the one ⌘O last picked
 cargo run --release -- ~/notes          # open ~/notes as the vault, like ⌘O would
 SYNAPSO_VAULT=/path cargo run --release # or another vault
+cargo run --release -- --foreground     # stay in this terminal, logs and all
 ```
 
-To get a `synapso` command on your `PATH` (`synapso .`, `synapso ~/notes`):
+To get a `synapso` command on your `PATH`:
 
 ```sh
 cargo install --path . --locked
 ```
+
+It works like `zed`: the prompt comes back at once, and with Synapso already
+open the path opens in that window, which comes to the front.
+
+| Command | What opens |
+| --- | --- |
+| `synapso` | the last vault, or the open window comes forward |
+| `synapso ~/notes` | `~/notes` as the vault (a missing name without a dot is made) |
+| `synapso plan.md` | that note, or board (`.canvas`); its folder becomes the vault when it is outside this one |
+| `synapso new.md` | a new empty note there, opened |
+| `synapso x.txt` | nothing: an error, and nothing is created |
 
 A vault to play in, with every feature in it:
 
@@ -68,7 +80,7 @@ SYNAPSO_VAULT=fixture/vault cargo run --release
 | Variable | What it does |
 | --- | --- |
 | `SYNAPSO_VAULT` | Open this folder as the vault |
-| `SYNAPSO_CONFIG` | Where the remembered vault path lives (tests use it to stay off yours) |
+| `SYNAPSO_CONFIG` | Where the remembered vault path and the open window's port live (tests use it to stay off yours; a build pointed elsewhere is a window of its own) |
 | `SYNAPSO_STATS=<file.csv>` | One CSV row per presented frame: interval, update, layout, render |
 | `SYNAPSO_DEBUG` | Print the chords and drag events the app sees |
 
