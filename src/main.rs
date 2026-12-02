@@ -8,6 +8,7 @@
 mod app;
 mod behave;
 mod board;
+mod cli;
 mod colorpop;
 mod field;
 mod format;
