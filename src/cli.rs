@@ -50,8 +50,14 @@ pub fn send(dir: &Path, paths: &[PathBuf]) -> bool {
             .split_once('\n')
             .ok_or(io::ErrorKind::InvalidData)?;
         let port: u16 = port.parse().map_err(|_| io::ErrorKind::InvalidData)?;
-        let mut stream =
-            TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), WAIT)?;
+        // ⚠️ short: a live window's port is accepted by the system, not by
+        // the window's thread, so it is at once; a dead one's is refused at
+        // once here, but Windows retries a refused connect for a while, and
+        // the file a closed window left would cost every launch that wait
+        let mut stream = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_millis(300),
+        )?;
         stream.set_read_timeout(Some(WAIT))?;
         let mut message = format!("{token}\n");
         for path in paths {
