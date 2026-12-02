@@ -24,8 +24,9 @@ use async_channel::{Receiver, Sender};
 
 /// What the command line hands the window, one `synapso` run at a time: the
 /// listener's thread sends, a task in the window receives (`main.rs`).
-pub static INBOX: LazyLock<(Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>)> =
-    LazyLock::new(async_channel::unbounded);
+pub static INBOX: LazyLock<Inbox> = LazyLock::new(async_channel::unbounded);
+
+type Inbox = (Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>);
 
 /// The file a window leaves in the config folder for the next `synapso`: its
 /// port, then its token, a line each.
@@ -108,6 +109,27 @@ pub fn listen(dir: &Path, inbox: Sender<Vec<PathBuf>>) -> io::Result<()> {
         }
     });
     Ok(())
+}
+
+/// Start the window as a process of its own and return, so the shell gets its
+/// prompt back: no terminal in or out, and out of the terminal's process
+/// group, so ^C and closing the terminal leave the window alone. The copy is
+/// told `--foreground`, or it would do this again.
+pub fn detach(paths: &[PathBuf]) -> io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .arg("--foreground")
+        .args(paths)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console of its own,
+    // and no ^C from this one (a release build has no console anyway)
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0008 | 0x0000_0200);
+    command.spawn().map(drop)
 }
 
 /// 128 random bits, as hex. ⚠️ std's `RandomState` is seeded from the

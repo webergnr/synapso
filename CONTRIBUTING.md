@@ -3,14 +3,15 @@
 ## Build and run
 
 ```sh
-cargo run                        # vault in ~/Synapso
+cargo run -- --foreground        # vault in ~/Synapso, logs in this terminal
 SYNAPSO_VAULT=/path cargo run    # or another vault
 python fixture/gen_vault.py      # a scratch vault in fixture/vault
 ```
 
 ⚠️ Anything that drives the app — a script, a manual test — points at a scratch
 vault with `SYNAPSO_VAULT` and a scratch config with `SYNAPSO_CONFIG`. The app
-writes, and ⌘O remembers.
+writes, and ⌘O remembers. The scratch config also keeps a dev build from
+handing its paths to an installed Synapso that is already open.
 
 No build step beyond `cargo`. macOS and Windows are the supported platforms:
 Linux needs the GTK dev packages `rfd` wants for ⌘O's folder dialog, which this

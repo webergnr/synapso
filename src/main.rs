@@ -46,23 +46,55 @@ const JB_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.tt
 const EXCALIFONT: &[u8] = include_bytes!("../assets/fonts/Excalifont-Regular.ttf");
 
 fn main() {
-    // `synapso <folder>`: ⌘O from a shell — that folder becomes the vault, now
-    // and next launch. Created if missing, and canonical: a relative path
-    // remembered as typed would open another folder from the next shell.
-    // Dashed args (an old Finder's `-psn_…`, a stray `--help`) aren't folders.
-    if let Some(dir) = std::env::args_os()
-        .skip(1)
+    // `synapso <file|folder>…`, as `zed <file>`: the paths open in the one
+    // window, started if none is open, and the prompt comes back (`cli.rs`).
+    // `--foreground` runs the window here instead, its logs in this terminal.
+    // Dashed args (an old Finder's `-psn_…`, a stray `--help`) aren't paths.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let foreground = args.iter().any(|a| a == "--foreground");
+    let args: Vec<PathBuf> = args
+        .into_iter()
+        .filter(|a| !a.to_string_lossy().starts_with('-'))
         .map(PathBuf::from)
-        .find(|a| !a.to_string_lossy().starts_with('-'))
-    {
-        let opened = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::canonicalize(&dir))
-            .map(|dir| PathBuf::from(plain(&dir.to_string_lossy())))
-            .and_then(|dir| synapso_core::vault::set_root(&dir));
-        if let Err(e) = opened {
-            eprintln!("synapso: can't open {}: {e}", dir.display());
+        .collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let paths = cli::prepare(&args, &cwd).unwrap_or_else(|why| {
+        eprintln!("synapso: {why}");
+        std::process::exit(1)
+    });
+    let instance = synapso_core::vault::config_dir();
+    if cli::send(&instance, &paths) {
+        if foreground {
+            eprintln!("synapso: sent to the Synapso already open; quit it to run this one here");
+        }
+        return;
+    }
+    // from a terminal, the window goes on in a process of its own; from the
+    // Finder or the Dock there is no terminal to hand back
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal();
+    if terminal && !foreground {
+        if let Err(e) = cli::detach(&paths) {
+            eprintln!("synapso: can't start the window: {e}");
             std::process::exit(1);
         }
+        return;
+    }
+    // this is the window. A folder, or a note outside the vault, moves the
+    // vault before anything is read from it; a failure there is the
+    // window's to say, when the inbox asks for the same move again
+    for path in &paths {
+        if let Some(dir) = cli::route(path, path.is_dir(), &vault_root()).vault {
+            let _ = synapso_core::vault::set_root(&dir);
+        }
+    }
+    if !paths.is_empty() {
+        let _ = cli::INBOX.0.try_send(paths);
+    }
+    if let Err(e) = cli::listen(&instance, cli::INBOX.0.clone()) {
+        eprintln!("synapso: the next `synapso` will open a window of its own: {e}");
     }
     let mut config = LaunchConfig::new();
     if let Some(stats) = stats::Stats::from_env() {
@@ -237,6 +269,21 @@ fn app() -> impl IntoElement {
             canvas_zoom: State::create(1.0),
             note_menu: State::create(None),
         }
+    });
+
+    // what the command line hands over (`cli.rs`): this run's own paths, then
+    // every later `synapso`'s, each one bringing the window forward
+    use_hook(|| {
+        let window = Platform::window_id();
+        spawn(async move {
+            while let Ok(paths) = cli::INBOX.1.recv().await {
+                take_paths(app, &paths);
+                Platform::get().with_window(window, |w| {
+                    w.set_minimized(false);
+                    w.focus_window();
+                });
+            }
+        })
     });
 
     let dark = *app.dark.read();
