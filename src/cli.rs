@@ -6,7 +6,116 @@
 //! ([`classify`], [`prepare`]) runs in the process the shell started, so a
 //! refusal reaches the terminal and nothing is created; the window's half
 //! ([`route`]) runs in the window, the only one that knows its vault.
+//!
+//! One window: the first `synapso` listens ([`listen`]) and every later one
+//! hands its paths over ([`send`]) and leaves. The channel is a loopback TCP
+//! port with a token, both in a file only this user can read, on every
+//! system: what runs on Windows is the code the tests run here.
+use std::collections::hash_map::RandomState;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+
+/// What the command line hands the window, one `synapso` run at a time: the
+/// listener's thread sends, a task in the window receives (`main.rs`).
+pub static INBOX: LazyLock<(Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>)> =
+    LazyLock::new(async_channel::unbounded);
+
+/// The file a window leaves in the config folder for the next `synapso`: its
+/// port, then its token, a line each.
+const INSTANCE: &str = "instance";
+
+/// How long a run waits on a port before deciding no window is behind it.
+/// The window answers from its own thread, so a busy window (⌘O's panel up)
+/// answers at once all the same.
+const WAIT: Duration = Duration::from_secs(2);
+
+/// Hand `paths` to the window listening from `dir`. True once it answered;
+/// false when no window is there (no file, a port nobody holds, or a port
+/// somebody else holds and does not answer).
+///
+/// The message: the token, then one path per line; the answer: `ok`.
+pub fn send(dir: &Path, paths: &[PathBuf]) -> bool {
+    let attempt = || -> io::Result<bool> {
+        let text = fs::read_to_string(dir.join(INSTANCE))?;
+        let (port, token) = text
+            .trim_end()
+            .split_once('\n')
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let port: u16 = port.parse().map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut stream =
+            TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), WAIT)?;
+        stream.set_read_timeout(Some(WAIT))?;
+        let mut message = format!("{token}\n");
+        for path in paths {
+            message.push_str(&path.to_string_lossy());
+            message.push('\n');
+        }
+        stream.write_all(message.as_bytes())?;
+        stream.shutdown(Shutdown::Write)?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        Ok(answer == "ok\n")
+    };
+    attempt().unwrap_or(false)
+}
+
+/// Be the window the next `synapso` finds: listen, leave the port and a
+/// fresh token in `dir`, and forward every message that carries the token
+/// into `inbox`.
+///
+/// ⚠️ the token is what keeps the channel this user's: any local account can
+/// reach a loopback port, only this one can read the file (0600 here; the
+/// user's own profile folder on Windows). Whoever binds a dead window's port
+/// later receives one run's paths, never the next window's token.
+pub fn listen(dir: &Path, inbox: Sender<Vec<PathBuf>>) -> io::Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let token = token();
+    fs::create_dir_all(dir)?;
+    // a fresh file, so the mode below is the one it has
+    let file = dir.join(INSTANCE);
+    let _ = fs::remove_file(&file);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let port = listener.local_addr()?.port();
+    options
+        .open(&file)?
+        .write_all(format!("{port}\n{token}\n").as_bytes())?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(WAIT));
+            let mut text = String::new();
+            // a few paths: the cap keeps a stranger from filling the memory
+            if (&stream).take(1 << 20).read_to_string(&mut text).is_err() {
+                continue;
+            }
+            let mut lines = text.lines();
+            if lines.next() != Some(token.as_str()) {
+                continue;
+            }
+            // into the inbox BEFORE the answer: a run that heard `ok` has
+            // its paths on their way
+            let _ = inbox.try_send(lines.map(PathBuf::from).collect());
+            let _ = (&stream).write_all(b"ok\n");
+        }
+    });
+    Ok(())
+}
+
+/// 128 random bits, as hex. ⚠️ std's `RandomState` is seeded from the
+/// system's random source, which is all a token needs: no crate for it.
+fn token() -> String {
+    let half = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", half(), half())
+}
 
 /// What a path names on disk, as the terminal found it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -232,5 +341,124 @@ mod tests {
             "# kept"
         );
         std::fs::remove_dir_all(&cwd).unwrap();
+    }
+
+    /// The port the window in `dir` left for the next run.
+    fn port_in(dir: &Path) -> u16 {
+        let text = std::fs::read_to_string(dir.join("instance")).unwrap();
+        text.lines().next().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn a_second_run_hands_its_paths_to_the_first() {
+        let dir = scratch("handoff");
+        let (tx, rx) = async_channel::unbounded();
+        listen(&dir, tx).unwrap();
+
+        // spaces and accents arrive as typed
+        let paths = vec![
+            dir.join("notas ç.md"),
+            dir.join("Application Support").join("a b.canvas"),
+        ];
+        assert!(send(&dir, &paths));
+        assert_eq!(rx.recv_blocking().unwrap(), paths);
+        // a bare `synapso`: nothing to open, the window only comes forward
+        assert!(send(&dir, &[]));
+        assert_eq!(rx.recv_blocking().unwrap(), Vec::<PathBuf>::new());
+
+        // the token is this user's alone
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("instance"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    /// A window that crashed leaves its file behind: the next run must not
+    /// hang on it, and becomes the window instead.
+    #[test]
+    fn a_window_that_died_is_no_window() {
+        let dir = scratch("stale");
+        assert!(!send(&dir, &[]), "no file at all");
+
+        let freed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = freed.local_addr().unwrap().port();
+        drop(freed);
+        std::fs::write(dir.join("instance"), format!("{port}\ntoken\n")).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!send(&dir, &[dir.join("a.md")]), "a port nobody holds");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+        // the port taken since by something that never answers
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        std::fs::write(dir.join("instance"), format!("{port}\ntoken\n")).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!send(&dir, &[dir.join("a.md")]), "a port that is not ours");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_stranger_without_the_token_gets_nothing() {
+        use std::io::{Read, Write};
+        let dir = scratch("stranger");
+        let (tx, rx) = async_channel::unbounded();
+        listen(&dir, tx).unwrap();
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port_in(&dir))).unwrap();
+        stream.write_all(b"not-the-token\n/etc/passwd\n").unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "");
+        assert!(rx.try_recv().is_err());
+
+        // and the window still answers its own user
+        assert!(send(&dir, &[]));
+    }
+
+    /// The listener's thread is not the window's: what it receives must wake
+    /// a task the window spawned, as `main.rs`'s inbox task is woken.
+    #[test]
+    fn a_handed_path_wakes_the_window_task() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use freya::prelude::*;
+        use freya_testing::prelude::*;
+
+        let dir = scratch("wake");
+        let (tx, rx) = async_channel::unbounded::<Vec<PathBuf>>();
+        listen(&dir, tx).unwrap();
+        let seen = Rc::new(RefCell::new(None));
+        let (mut r, _) = TestingRunner::new(
+            {
+                let seen = seen.clone();
+                move || {
+                    use_hook(|| {
+                        let (seen, rx) = (seen.clone(), rx.clone());
+                        spawn(async move {
+                            while let Ok(paths) = rx.recv().await {
+                                *seen.borrow_mut() = Some(paths);
+                            }
+                        })
+                    });
+                    rect()
+                }
+            },
+            (100., 100.).into(),
+            |_| {},
+            1.0,
+        );
+        r.sync_and_update();
+        r.handle_events_immediately();
+        assert_eq!(*seen.borrow(), None, "nothing sent yet");
+
+        assert!(send(&dir, &[dir.join("a.md")]));
+        r.handle_events_immediately();
+        assert_eq!(*seen.borrow(), Some(vec![dir.join("a.md")]));
     }
 }
