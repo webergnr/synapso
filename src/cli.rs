@@ -164,8 +164,14 @@ pub struct Route {
 
 /// The window's half of the case table, against the vault on screen: a folder
 /// becomes the vault; a document opens where it is, its own folder becoming
-/// the vault when it is outside this one. Both paths canonical.
+/// the vault when it is outside this one. `path` canonical ([`prepare`]).
+///
+/// ⚠️ the vault as it was picked may be spelled another way (a link, `/var`
+/// for `/private/var`), and read as two folders a note would move the vault
+/// to itself, or to its own subfolder: compared canonical, here, so no
+/// caller can forget it.
 pub fn route(path: &Path, is_dir: bool, vault: &Path) -> Route {
+    let vault = &canonical(vault).unwrap_or_else(|_| vault.to_path_buf());
     if is_dir {
         return Route {
             vault: (path != vault).then(|| path.to_path_buf()),
@@ -213,11 +219,16 @@ pub fn prepare(args: &[PathBuf], cwd: &Path) -> Result<Vec<PathBuf>, String> {
                 Some(Make::Dir) => std::fs::create_dir_all(&path),
                 None => Ok(()),
             }
-            .and_then(|()| std::fs::canonicalize(&path))
-            .map(|p| PathBuf::from(crate::plain(&p.to_string_lossy())))
+            .and_then(|()| canonical(&path))
             .map_err(|e| cant(arg, &e))
         })
         .collect()
+}
+
+/// A path as the command line hands it on: canonical, spelled as the picker
+/// spells it (`crate::plain`).
+pub fn canonical(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(|p| PathBuf::from(crate::plain(&p.to_string_lossy())))
 }
 
 #[cfg(test)]
@@ -292,17 +303,32 @@ mod tests {
         }
     }
 
+    /// The vault as ⌘O picked it, the path as `canonicalize` spells it: the
+    /// temp folder is `/var/…` and `/private/var/…` on a Mac. Taken for two
+    /// folders, the note would move the vault to itself.
+    #[test]
+    fn a_vault_spelled_another_way_is_still_the_vault() {
+        let picked = scratch("spelling");
+        std::fs::write(picked.join("a.md"), "").unwrap();
+        assert_eq!(
+            route(&canonical(&picked.join("a.md")).unwrap(), false, &picked),
+            Route {
+                vault: None,
+                open: Some("a.md".into()),
+            }
+        );
+        assert_eq!(
+            route(&canonical(&picked).unwrap(), true, &picked).vault,
+            None
+        );
+        std::fs::remove_dir_all(&picked).unwrap();
+    }
+
     fn scratch(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("synapso-cli-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn canonical(path: &Path) -> PathBuf {
-        PathBuf::from(crate::plain(
-            &std::fs::canonicalize(path).unwrap().to_string_lossy(),
-        ))
     }
 
     #[test]
@@ -324,9 +350,9 @@ mod tests {
         assert_eq!(
             ready,
             [
-                canonical(&cwd.join("new.md")),
-                canonical(&cwd.join("folder")),
-                canonical(&cwd.join("sub"))
+                canonical(&cwd.join("new.md")).unwrap(),
+                canonical(&cwd.join("folder")).unwrap(),
+                canonical(&cwd.join("sub")).unwrap()
             ]
         );
         assert_eq!(std::fs::read_to_string(cwd.join("new.md")).unwrap(), "");
@@ -335,7 +361,7 @@ mod tests {
         // an absolute path ignores `cwd`, and an existing note is left as it is
         std::fs::write(cwd.join("sub/kept.md"), "# kept").unwrap();
         let kept = prepare(&[cwd.join("sub/kept.md")], Path::new("/elsewhere")).unwrap();
-        assert_eq!(kept, [canonical(&cwd.join("sub/kept.md"))]);
+        assert_eq!(kept, [canonical(&cwd.join("sub/kept.md")).unwrap()]);
         assert_eq!(
             std::fs::read_to_string(cwd.join("sub/kept.md")).unwrap(),
             "# kept"

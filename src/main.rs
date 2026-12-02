@@ -507,7 +507,15 @@ pub fn open_vault(app: App) {
     else {
         return;
     };
-    let root = match synapso_core::vault::set_root(&picked) {
+    load_vault(app, &picked);
+}
+
+/// `picked` becomes the vault, now and next launch, and the panes start on
+/// its session: ⌘O after its panel, `synapso <folder>` with the window open.
+/// False, with a toast, when it can't. ⚠️ the caller flushed first
+/// (`vault::set_root`'s rule).
+fn load_vault(app: App, picked: &std::path::Path) -> bool {
+    let root = match synapso_core::vault::set_root(picked) {
         Ok(root) => root,
         Err(e) => {
             app.toast(
@@ -515,7 +523,7 @@ pub fn open_vault(app: App) {
                 e.to_string(),
                 None,
             );
-            return;
+            return false;
         }
     };
     let index = Index::load(&root);
@@ -538,6 +546,7 @@ pub fn open_vault(app: App) {
     d.set(HashSet::new());
     g.write().focus = note;
     app.toast(format!("opened {}", root.display()), "", None);
+    true
 }
 
 /// The Dock and ⌘⇥ show a terminal-launched binary with the generic
@@ -974,6 +983,30 @@ pub fn take_files(app: App, paths: &[PathBuf]) {
     }
 }
 
+/// Paths from the command line (`cli.rs`), already checked, made and
+/// canonical: a folder becomes the vault, a document opens, its own folder
+/// becoming the vault when it is outside this one.
+pub fn take_paths(app: App, paths: &[PathBuf]) {
+    for path in paths {
+        let route = cli::route(path, path.is_dir(), &app.root());
+        // ⚠️ ⌘O's guard: what is typed reaches disk before the vault moves,
+        // and a refusal (the toast says why) keeps it where it is
+        if let Some(dir) = &route.vault
+            && !(app.flush("open vault") && load_vault(app, dir))
+        {
+            return;
+        }
+        if let Some(rel) = route.open {
+            // the terminal made it a moment ago, or it came after the vault
+            // was read: a board the index does not know opens as a note
+            if app.index.read().doc(&rel).is_none() {
+                app.reindex();
+            }
+            app.open(&rel);
+        }
+    }
+}
+
 /// Where a file event happened, in the logical pixels every layout area and
 /// pointer event uses.
 ///
@@ -1103,6 +1136,60 @@ mod tests {
         assert_eq!(relink_canvases(&root, "plan.md", "roadmap.md"), (1, vec![]));
         let board = synapso_core::vault::Canvas::load(&root.join("board.canvas")).unwrap();
         assert_eq!(board.nodes[0].file.as_deref(), Some("roadmap.md"));
+    }
+
+    /// `synapso plan.canvas` with the window open: the terminal made the file
+    /// a moment ago, so the index read at launch has never seen it.
+    ///
+    /// ⚠️ inside the vault only, and asserted before each call: a vault move
+    /// is `vault::set_root`, which writes the REAL remembered vault of
+    /// whoever runs the tests. The vault's spellings are `cli.rs`'s test.
+    #[test]
+    fn a_path_from_the_command_line_opens_in_its_own_pane() {
+        use std::{cell::Cell, rc::Rc};
+
+        use freya_testing::prelude::*;
+
+        let root = std::env::temp_dir().join(format!("synapso-cli-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = cli::canonical(&root).unwrap();
+        std::fs::write(root.join("a.md"), "# a").unwrap();
+        let held = Rc::new(Cell::new(None::<crate::app::App>));
+        let (mut r, _) = TestingRunner::new(
+            {
+                let (held, root) = (held.clone(), root.clone());
+                move || {
+                    held.set(Some(use_provide_context(|| {
+                        crate::note::find_tests::shell(&root)
+                    })));
+                    rect()
+                }
+            },
+            (400., 300.).into(),
+            |_| {},
+            1.0,
+        );
+        r.sync_and_update();
+        let app = held.get().expect("rendered");
+        let made = |rel: &str, text: &str| {
+            std::fs::write(root.join(rel), text).unwrap();
+            let path = cli::canonical(&root.join(rel)).unwrap();
+            assert_eq!(cli::route(&path, false, &root).vault, None);
+            path
+        };
+
+        let board = made("plan.canvas", "{}");
+        r.run_in(|| take_paths(app, &[board]));
+        let (note, canvas) = r.run_in(|| (app.note.peek().clone(), app.canvas.peek().clone()));
+        assert_eq!(canvas, "plan.canvas", "a board opens in the board");
+        assert_eq!(note, "a.md", "and the note stays");
+
+        let deeper = made("sub/b.md", "# b");
+        r.run_in(|| take_paths(app, &[deeper]));
+        assert_eq!(r.run_in(|| app.note.peek().clone()), "sub/b.md");
+        assert_eq!(r.run_in(|| app.root()), root, "inside the vault, it stays");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A board that will not save keeps the old name: the rename says which.
