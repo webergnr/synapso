@@ -2181,7 +2181,10 @@ impl Scene {
             .and_then(|rest| rest.strip_suffix("]]"))
             .filter(|inner| !inner.contains("]]") && !inner.contains('\n'))
             .map(|inner| inner.split('|').next().unwrap_or(inner).trim())
-            .filter(|name| !name.is_empty() && !name.to_lowercase().starts_with("canvas:"));
+            .filter(|name| {
+                let scheme = name.split_once(':').map(|(scheme, _)| scheme.trim());
+                !name.is_empty() && !scheme.is_some_and(|s| s.eq_ignore_ascii_case("canvas"))
+            });
         if let Some(name) = mention {
             let (file, section) = match name.split_once('#') {
                 Some((file, heading)) => (file, Some(heading.trim().to_string())),
@@ -4015,11 +4018,16 @@ mod tests {
         assert_eq!(n.excerpt, None);
     }
 
-    /// ⚠️ a canvas mention names a card, not a note; and two mentions are not
-    /// one mention whose name is `a]]\n[[b`.
+    /// ⚠️ a canvas mention names a card, not a note — in any spelling a note
+    /// follows (`canvas_mention` in the shell: any case, space around the
+    /// colon); and two mentions are not one mention whose name is `a]]\n[[b`.
     #[test]
     fn a_canvas_mention_or_two_mentions_land_as_a_label() {
-        for text in ["[[canvas: board#id:3|token store]]", "[[a]]\n[[b]]"] {
+        for text in [
+            "[[canvas: board#id:3|token store]]",
+            "[[Canvas : board]]",
+            "[[a]]\n[[b]]",
+        ] {
             let mut scene = scene_with(vec![]);
             scene.paste_text(Point::ORIGIN, text, ("", &[]), None);
             let n = pasted(&scene);
