@@ -2145,6 +2145,61 @@ impl Scene {
         self.select_one(Selection::Node(id));
     }
 
+    /// ⌘V of the clipboard's `text` over the board, most specific first:
+    ///
+    /// 1. `board_copy` — what the last board ⌘C wrote and the nodes behind it —
+    ///    while the clipboard still holds exactly that: copies of the nodes,
+    ///    colour and size kept. Anything copied since, here or in another
+    ///    app, no longer matches, and the old nodes stay where they were;
+    /// 2. `[[note]]` / `[[note#section]]`, never `[[canvas: …]]`: a doc card;
+    /// 3. `note_copy` — the note, the text and whether it was all of it, from
+    ///    a note's last ⌘C — while the clipboard still holds that text: a
+    ///    quote card, the one "send to canvas" makes, or the note's own card;
+    /// 4. anything else: a label where it landed.
+    ///
+    /// The system clipboard carries no provenance: the copies are known by
+    /// the clipboard still holding what they wrote.
+    pub fn paste_text(
+        &mut self,
+        at: Point,
+        text: &str,
+        board_copy: (&str, &[vault::Node]),
+        note_copy: Option<(&str, &str, bool)>,
+    ) {
+        let text = text.trim();
+        let (written, nodes) = board_copy;
+        if written.trim() == text && !nodes.is_empty() {
+            self.paste_nodes(at, nodes);
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        // one mention and nothing else: `[[a]]\n[[b]]` is not a note `a]]\n[[b`
+        let mention = text
+            .strip_prefix("[[")
+            .and_then(|rest| rest.strip_suffix("]]"))
+            .filter(|inner| !inner.contains("]]") && !inner.contains('\n'))
+            .map(|inner| inner.split('|').next().unwrap_or(inner).trim())
+            .filter(|name| {
+                let scheme = name.split_once(':').map(|(scheme, _)| scheme.trim());
+                !name.is_empty() && !scheme.is_some_and(|s| s.eq_ignore_ascii_case("canvas"))
+            });
+        if let Some(name) = mention {
+            let (file, section) = match name.split_once('#') {
+                Some((file, heading)) => (file, Some(heading.trim().to_string())),
+                None => (name, None),
+            };
+            self.attach_ref(None, at, file, section);
+            return;
+        }
+        match note_copy.filter(|(_, quote, _)| quote.trim() == text) {
+            Some((rel, _, true)) => self.attach_ref(None, at, rel, None),
+            Some((rel, quote, false)) => self.add_excerpt(at, rel, quote),
+            None => self.add_label(at, text),
+        }
+    }
+
     /// "Send to canvas": a doc card that quotes the selected slice of the note.
     /// It is a reference, not a copy — the text stays editable in the note.
     pub fn add_excerpt(&mut self, at: Point, file: &str, excerpt: &str) {
@@ -3917,6 +3972,140 @@ mod tests {
                 "![](assets/pasted-3.png)\n[[canvas: {name}#id:8|notes/plan.md]]"
             ))
         );
+    }
+
+    /// A scene holding one red "token store" box, selected, and what board ⌘C
+    /// keeps of it: the text it wrote to the clipboard and the nodes behind it.
+    fn copied_box() -> (Scene, String, Vec<vault::Node>) {
+        let mut red = vault::Node::new(
+            "1".into(),
+            Shape::Rect,
+            Rect::from_origin_size(Point::ORIGIN, Size::new(100.0, 40.0)),
+            "token store",
+        );
+        red.color = Some("1".into());
+        let mut scene = scene_with(vec![red]);
+        scene.selected = vec![Selection::Node("1".into())];
+        let written = scene.copy_text().expect("a named box copies as text");
+        let nodes = scene.copied_nodes();
+        (scene, written, nodes)
+    }
+
+    /// The only node `paste_text` added to an empty scene.
+    fn pasted(scene: &Scene) -> &vault::Node {
+        match &scene.canvas.nodes[..] {
+            [n] => n,
+            all => panic!("one node pasted, got {all:?}"),
+        }
+    }
+
+    #[test]
+    fn pasted_text_that_names_nothing_lands_as_a_label() {
+        let mut scene = scene_with(vec![]);
+        scene.paste_text(Point::new(10.0, 20.0), "  buy milk\n", ("", &[]), None);
+        let n = pasted(&scene);
+        assert_eq!((n.shape(), n.caption()), (Shape::Label, "buy milk"));
+    }
+
+    #[test]
+    fn a_pasted_note_mention_lands_as_a_doc_card() {
+        let mut scene = scene_with(vec![]);
+        let text = "[[auth-flow#Token store|the token bit]]";
+        scene.paste_text(Point::ORIGIN, text, ("", &[]), None);
+        let n = pasted(&scene);
+        assert_eq!(n.file.as_deref(), Some("auth-flow.md"));
+        assert_eq!(n.subpath.as_deref(), Some("#Token store"));
+        assert_eq!(n.excerpt, None);
+    }
+
+    /// ⚠️ a canvas mention names a card, not a note — in any spelling a note
+    /// follows (`canvas_mention` in the shell: any case, space around the
+    /// colon); and two mentions are not one mention whose name is `a]]\n[[b`.
+    #[test]
+    fn a_canvas_mention_or_two_mentions_land_as_a_label() {
+        for text in [
+            "[[canvas: board#id:3|token store]]",
+            "[[Canvas : board]]",
+            "[[a]]\n[[b]]",
+        ] {
+            let mut scene = scene_with(vec![]);
+            scene.paste_text(Point::ORIGIN, text, ("", &[]), None);
+            let n = pasted(&scene);
+            assert_eq!((n.shape(), n.caption()), (Shape::Label, text));
+        }
+    }
+
+    #[test]
+    fn a_board_copy_still_on_the_clipboard_pastes_copies_of_the_nodes() {
+        let (mut scene, written, nodes) = copied_box();
+        scene.paste_text(Point::new(0.0, 300.0), &written, (&written, &nodes), None);
+        let [_, copy] = &scene.canvas.nodes[..] else {
+            panic!("a copy beside the box: {:?}", scene.canvas.nodes);
+        };
+        assert_eq!(
+            (copy.shape(), copy.caption(), copy.color.as_deref()),
+            (Shape::Rect, "token store", Some("1"))
+        );
+        assert_eq!((copy.x, copy.y), (0.0, 300.0));
+    }
+
+    /// ⚠️ the stale-copy bug: the board pasted its last ⌘C's nodes whatever
+    /// the clipboard held since, so text copied anywhere else re-pasted them.
+    #[test]
+    fn a_board_copy_replaced_on_the_clipboard_pastes_the_new_text_not_the_old_nodes() {
+        let (mut scene, written, nodes) = copied_box();
+        scene.paste_text(
+            Point::new(0.0, 300.0),
+            "from a note",
+            (&written, &nodes),
+            None,
+        );
+        let [_, n] = &scene.canvas.nodes[..] else {
+            panic!("one node beside the box: {:?}", scene.canvas.nodes);
+        };
+        assert_eq!((n.shape(), n.caption()), (Shape::Label, "from a note"));
+    }
+
+    /// Nodes with no caption copy as no text: board ⌘C writes an empty
+    /// clipboard, and an empty clipboard is still that copy.
+    #[test]
+    fn a_copy_of_unnamed_nodes_pastes_them_back() {
+        let mut scene = scene_with(vec![node("1", Shape::Ellipse, 0.0, 0.0, 80.0, 80.0)]);
+        scene.selected = vec![Selection::Node("1".into())];
+        assert_eq!(scene.copy_text(), None);
+        let nodes = scene.copied_nodes();
+        scene.paste_text(Point::new(0.0, 300.0), "", ("", &nodes), None);
+        assert_eq!(scene.canvas.nodes.len(), 2);
+        assert_eq!(scene.canvas.nodes[1].shape(), Shape::Ellipse);
+    }
+
+    /// The clipboard carries no provenance: text copied out of a note is
+    /// known by the note's last ⌘C still being what the clipboard holds.
+    #[test]
+    fn text_copied_out_of_a_note_lands_as_a_quote_card_and_a_whole_note_as_its_card() {
+        let rel = "notes/auth-flow.md";
+        let mut scene = scene_with(vec![]);
+        let quote = "the token rotates";
+        scene.paste_text(
+            Point::ORIGIN,
+            "the token rotates\n",
+            ("", &[]),
+            Some((rel, quote, false)),
+        );
+        let n = pasted(&scene);
+        assert_eq!(n.file.as_deref(), Some(rel));
+        assert_eq!(n.excerpt.as_deref(), Some(quote));
+
+        let mut scene = scene_with(vec![]);
+        let all = "# Auth\n\nthe token rotates\n";
+        scene.paste_text(Point::ORIGIN, all, ("", &[]), Some((rel, all, true)));
+        let n = pasted(&scene);
+        assert_eq!((n.file.as_deref(), n.excerpt.as_deref()), (Some(rel), None));
+
+        // copied elsewhere since: just text
+        let mut scene = scene_with(vec![]);
+        scene.paste_text(Point::ORIGIN, "other", ("", &[]), Some((rel, quote, false)));
+        assert_eq!(pasted(&scene).shape(), Shape::Label);
     }
 
     /// ⚠️ the regression this guards: the grip is drawn `GRIP_GAP` screen
