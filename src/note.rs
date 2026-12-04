@@ -142,12 +142,12 @@ thread_local! {
     /// The open note's "write now": switching notes, flipping the theme and
     /// closing the window all call it while the pane is still alive.
     static FLUSH: std::cell::RefCell<Option<Flush>> = const { std::cell::RefCell::new(None) };
-    /// The last ⌘C or ⌘X in a note: see [`last_copy`].
+    /// The last ⌘C in a note: see [`last_copy`].
     static COPIED: std::cell::RefCell<Option<(String, String, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The last ⌘C or ⌘X in a note: the note, the words, and whether they were
-/// all of it. The clipboard carries no provenance, so the board's ⌘V quotes
+/// The last ⌘C in a note, until a ⌘X: the note, the words, and whether they
+/// were all of it. The clipboard carries no provenance, so the board's ⌘V quotes
 /// the note only while the clipboard still holds these words
 /// (`Scene::paste_text`).
 pub fn last_copy() -> Option<(String, String, bool)> {
@@ -472,9 +472,14 @@ impl Component for NotePane {
                     touch();
                     return;
                 }
-                // the editor's ⌘C/⌘X write the words; where they came from is
-                // ours to keep, for the board's ⌘V (`last_copy`)
-                if crate::ctrl(&e) && matches!(e.code, Code::KeyC | Code::KeyX) {
+                // the editor's ⌘C writes the words; where they came from is
+                // ours to keep, for the board's ⌘V (`last_copy`). ⚠️ not ⌘X:
+                // cut words are no longer in the note, and a quote of them
+                // would be stale the moment it lands — they paste as a label
+                if crate::ctrl(&e) && e.code == Code::KeyX {
+                    COPIED.with(|c| *c.borrow_mut() = None);
+                }
+                if crate::ctrl(&e) && e.code == Code::KeyC {
                     let ed = editable.editor().read();
                     if let Some(words) = ed.get_selected_text() {
                         let whole = ed.get_selection_range() == Some((0, ed.len_utf16_cu()));
@@ -4392,6 +4397,10 @@ pub(crate) mod find_tests {
         key(&mut r, Key::Character("a".into()), Code::KeyA, cmd);
         key(&mut r, Key::Character("c".into()), Code::KeyC, cmd);
         assert_eq!(last_copy(), Some(("a.md".into(), text.into(), true)));
+
+        // cut words left the note: a quote of them would be stale on landing
+        key(&mut r, Key::Character("x".into()), Code::KeyX, cmd);
+        assert_eq!(last_copy(), None, "a cut is not a copy to quote");
     }
 
     /// The keys the fork's editor learned in its wave 1 (webergnr/freya
