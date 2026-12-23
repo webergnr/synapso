@@ -35,8 +35,10 @@ type Flush = Box<dyn Fn() -> Option<String>>;
 
 thread_local! {
     static FLUSH: std::cell::RefCell<Option<Flush>> = const { std::cell::RefCell::new(None) };
-    /// Nodes copied with ⌘C, for ⌘V on any board.
-    static BOARD_CLIP: std::cell::RefCell<Vec<vault::Node>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last ⌘C on a board: the text it wrote to the system clipboard and
+    /// the nodes behind it, for ⌘V on any board while the clipboard still
+    /// holds that text (`Scene::paste_text`).
+    static BOARD_CLIP: std::cell::RefCell<(String, Vec<vault::Node>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
 }
 
 /// Write the open board now, if it holds anything unsaved. Says why, when
@@ -1625,7 +1627,7 @@ impl Component for Board {
                     .read()
                     .view
                     .to_world(KPoint::new(size.width / 2., size.height / 2.));
-                // a picture on the system clipboard wins; else the board's own copy
+                // a picture on the system clipboard wins; else its text
                 match vault::paste_image(&root) {
                     Ok(file) => {
                         let dims = vault::image_size(&root, &file);
@@ -1637,11 +1639,19 @@ impl Component for Board {
                         if std::env::var_os("SYNAPSO_DEBUG").is_some() {
                             eprintln!("paste image: {err}");
                         }
-                        let nodes = BOARD_CLIP.with(|c| c.borrow().clone());
-                        if !nodes.is_empty() {
-                            scene.write().paste_nodes(centre, &nodes);
-                            schedule_save();
-                        }
+                        // no text reads as empty: what a copy of unnamed nodes wrote
+                        let text = freya::clipboard::Clipboard::get().unwrap_or_default();
+                        let note = crate::note::last_copy();
+                        let note = note
+                            .as_ref()
+                            .map(|(rel, words, whole)| (&**rel, &**words, *whole));
+                        BOARD_CLIP.with(|c| {
+                            let (written, nodes) = &*c.borrow();
+                            scene
+                                .write()
+                                .paste_text(centre, &text, (written, nodes), note);
+                        });
+                        schedule_save();
                     }
                 }
                 return;
@@ -2159,17 +2169,23 @@ fn mark_unsaved(app: App, rel: &str, unsaved: bool) {
     }
 }
 
-/// ⌘C and the menu's copy: the nodes go to BOARD_CLIP for ⌘V on any board,
-/// and the system's copy is a `[[canvas: …]]` reference, live when it lands
-/// in a note.
+/// ⌘C and the menu's copy: the system's copy is a `[[canvas: …]]` reference,
+/// live when it lands in a note, and BOARD_CLIP keeps that text with the
+/// nodes behind it for ⌘V on any board.
+///
+/// ⚠️ nodes with no caption copy as no text, and the clipboard is written
+/// anyway, empty: left alone it would still hold what was copied before, and
+/// ⌘V — here or in a note — would paste that instead of these nodes.
 fn copy_selection(scene: &Scene) {
     let nodes = scene.copied_nodes();
-    if !nodes.is_empty() {
-        BOARD_CLIP.with(|c| *c.borrow_mut() = nodes);
-    }
-    if let Some(text) = scene.copy_text() {
-        let _ = freya::clipboard::Clipboard::set(text);
-    }
+    let Some(text) = scene
+        .copy_text()
+        .or_else(|| (!nodes.is_empty()).then(String::new))
+    else {
+        return;
+    };
+    let _ = freya::clipboard::Clipboard::set(text.clone());
+    BOARD_CLIP.with(|c| *c.borrow_mut() = (text, nodes));
 }
 
 /// The menu's "new note here": a fresh note in the board's folder, pinned
