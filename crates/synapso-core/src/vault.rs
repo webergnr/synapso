@@ -185,6 +185,38 @@ pub fn unique_path(root: &Path, stem: &str, ext: &str) -> PathBuf {
     path
 }
 
+/// The file a new note or canvas (`ext`) starts as in `dir`: an `untitled`
+/// one there that nobody has named or written in yet, else a fresh one. ⌘N
+/// pressed five times is one note, not five.
+pub fn untitled(dir: &Path, ext: &str) -> io::Result<PathBuf> {
+    let unnamed = |path: &Path| {
+        path.extension().is_some_and(|e| e == ext)
+            && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                s.strip_prefix("untitled").is_some_and(|n| {
+                    let number = n.strip_prefix('-');
+                    n.is_empty() || number.is_some_and(|d| d.parse::<u32>().is_ok())
+                })
+            })
+    };
+    // ⚠️ one that does not read, or does not parse, is not blank
+    let blank = |path: &Path| match ext {
+        "canvas" => Canvas::load(path)
+            .is_ok_and(|c| c.nodes.is_empty() && c.edges.is_empty() && c.extra.is_empty()),
+        _ => read(path).is_ok_and(|text| text.trim().is_empty()),
+    };
+    let left = fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| unnamed(path) && blank(path))
+        .min();
+    if let Some(path) = left {
+        return Ok(path);
+    }
+    let path = unique_path(dir, "untitled", ext);
+    write(&path, if ext == "canvas" { "{}" } else { "" })?;
+    Ok(path)
+}
+
 /// Latin letters carrying marks, flattened — enough for pt-BR and the
 /// languages next door. Anything else the slug turns into a dash.
 const FOLD: [(&str, char); 8] = [
@@ -1317,6 +1349,21 @@ impl Canvas {
         })
     }
 
+    /// The place in the stack each edge is drawn at: right under the topmost
+    /// of its two ends, so a panel that holds an end is never over the line
+    /// that reaches it, and what was stacked over both ends still is. `None`
+    /// when an end is missing.
+    pub fn edge_layers(&self) -> Vec<Option<usize>> {
+        let ids = self.nodes.iter().enumerate();
+        let place: std::collections::HashMap<&str, usize> =
+            ids.map(|(i, n)| (n.id.as_str(), i)).collect();
+        let at = |id: &str| place.get(id).copied();
+        self.edges
+            .iter()
+            .map(|e| Some(at(&e.from_node)?.max(at(&e.to_node)?)))
+            .collect()
+    }
+
     /// Ids are only unique within a file, so a counter is enough — but the
     /// file is hand-editable, so the counter cannot assume anyone respected
     /// it. `u32` overflowed on an id like `"4294967295"` (panics in debug,
@@ -2229,6 +2276,48 @@ mod tests {
             vec![kept],
             "the trash is not the vault"
         );
+    }
+
+    #[test]
+    fn a_new_document_takes_the_untitled_one_still_empty() {
+        let dir = std::env::temp_dir().join(format!("synapso-untitled-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let made = |ext: &str| {
+            let path = untitled(&dir, ext).unwrap();
+            path.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        let put = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+        // five in a row are one file
+        for _ in 0..5 {
+            assert_eq!(made("md"), "untitled.md");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // written in: it is somebody's, and the next is a new one
+        put("untitled.md", "words");
+        assert_eq!(made("md"), "untitled-2.md");
+        assert_eq!(made("md"), "untitled-2.md");
+        // an empty note with a name of its own is not up for grabs
+        put("untitled-2.md", "more");
+        put("diary.md", "");
+        put("untitled-ideas.md", "");
+        assert_eq!(made("md"), "untitled-3.md");
+        // a board is empty when nothing is on it, however that is spelled
+        put("untitled.canvas", r#"{"nodes":[],"edges":[]}"#);
+        assert_eq!(made("canvas"), "untitled.canvas");
+        put(
+            "untitled.canvas",
+            r#"{"nodes":[{"id":"1","type":"text","text":"a","x":0,"y":0,"width":9,"height":9}]}"#,
+        );
+        assert_eq!(made("canvas"), "untitled-2.canvas");
+        // one that does not parse is not empty: it is left alone
+        put("untitled-2.canvas", "{ broken");
+        assert_eq!(made("canvas"), "untitled-3.canvas");
+        assert_eq!(
+            fs::read_to_string(dir.join("untitled-2.canvas")).unwrap(),
+            "{ broken"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

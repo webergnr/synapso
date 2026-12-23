@@ -534,14 +534,14 @@ fn draw_frame(cv: &sk::Canvas, fc: &sk::FontCollection, f: &Frame, w: f32, h: f3
 
     let legible = |size: f32| size * z >= MIN_TEXT;
 
-    // edges under the nodes, each name on its own edge's layer: a card over
-    // the line covers the word too, the way it covers the line
-    for e in &f.canvas.edges {
+    // an edge and its name are one layer: a card over the line covers the
+    // word too, the way it covers the line
+    let draw_edge = |e: &vault::Edge| {
         let (Some(a), Some(b)) = (
             by_id.get(e.from_node.as_str()),
             by_id.get(e.to_node.as_str()),
         ) else {
-            continue;
+            return;
         };
         let route = e.route();
         let line = geom::route_edge(e, a, b);
@@ -624,7 +624,8 @@ fn draw_frame(cv: &sk::Canvas, fc: &sk::FontCollection, f: &Frame, w: f32, h: f3
             cv.draw_rrect(sk::SkRRect::new_rect_xy(rect, 3., 3.), &paint(p.canvas_bg));
             t.paint(cv, (rect.left + 4., rect.top + 2.));
         }
-    }
+    };
+    let layers = f.canvas.edge_layers();
 
     // what's on screen, in world units
     let screen = kurbo::Rect::new(0., 0., f64::from(w), f64::from(h));
@@ -633,8 +634,18 @@ fn draw_frame(cv: &sk::Canvas, fc: &sk::FontCollection, f: &Frame, w: f32, h: f3
         f.view.to_world(KPoint::new(screen.x1, screen.y1)),
     );
 
-    // nodes, in stacking order
-    for node in &f.canvas.nodes {
+    // nodes, in stacking order, each edge right under its topmost end.
+    // ⚠️ before the cull: an edge crosses the screen with both ends off it
+    for (i, node) in f.canvas.nodes.iter().enumerate() {
+        for (e, _) in f
+            .canvas
+            .edges
+            .iter()
+            .zip(&layers)
+            .filter(|(_, l)| **l == Some(i))
+        {
+            draw_edge(e);
+        }
         let r = node.rect();
         if !r.inflate(40., 40.).overlaps(world_screen) {
             continue;
@@ -1122,7 +1133,8 @@ fn doc_card(
     cv.restore();
 }
 
-/// Tool rail entries: the design's nine, keyed as the app keys them.
+/// Tool rail entries, keyed as the app keys them. No line beside the arrow:
+/// they are one connector, and the style bar has its route and its heads.
 /// A tool: what it is, its name, its key and its icon.
 type ToolEntry = (
     Tool,
@@ -1131,13 +1143,12 @@ type ToolEntry = (
     (&'static str, &'static [u8]),
 );
 
-const TOOLS: [ToolEntry; 9] = [
+const TOOLS: [ToolEntry; 8] = [
     (Tool::Select, "Select", "V", icons::T_SELECT),
     (Tool::Rect, "Rectangle", "R", icons::T_RECT),
     (Tool::Ellipse, "Ellipse", "O", icons::T_ELLIPSE),
     (Tool::Triangle, "Triangle", "Y", icons::T_TRIANGLE),
     (Tool::Arrow, "Arrow", "A", icons::T_ARROW),
-    (Tool::Line, "Line", "L", icons::T_LINE),
     (Tool::Pen, "Pen", "P", icons::T_PEN),
     (Tool::Text, "Text", "T", icons::T_TEXT),
     (Tool::Frame, "Frame", "F", icons::T_FRAME),
@@ -1639,7 +1650,7 @@ impl Component for Board {
                         if std::env::var_os("SYNAPSO_DEBUG").is_some() {
                             eprintln!("paste image: {err}");
                         }
-                        // no text reads as empty: what a copy of unnamed nodes wrote
+                        // no text reads as empty: a copy with nothing to say wrote that
                         let text = freya::clipboard::Clipboard::get().unwrap_or_default();
                         let note = crate::note::last_copy();
                         let note = note
@@ -1679,7 +1690,6 @@ impl Component for Board {
                 Code::KeyO => Some(Tool::Ellipse),
                 Code::KeyY => Some(Tool::Triangle),
                 Code::KeyA => Some(Tool::Arrow),
-                Code::KeyL => Some(Tool::Line),
                 Code::KeyP => Some(Tool::Pen),
                 Code::KeyT => Some(Tool::Text),
                 Code::KeyF => Some(Tool::Frame),
@@ -1866,12 +1876,14 @@ impl Component for Board {
                         height: Size::px(10.),
                         glow: false,
                     }))
-                    .child(
-                        label()
-                            .text(name)
-                            .color(c().text_primary)
-                            .font_weight(FontWeight::MEDIUM),
-                    )
+                    // the note's own name crumb: a click on it renames the board
+                    .child(crate::note::NameCrumb {
+                        naming: app.naming.read().as_deref() == Some(rel.as_str()),
+                        rel: rel.clone(),
+                        file: name,
+                        dot: None,
+                        fit: true,
+                    })
                     .child(
                         rect()
                             .on_sized(move |e: Event<SizedEventData>| chevron_area.set(e.area))
@@ -2173,7 +2185,7 @@ fn mark_unsaved(app: App, rel: &str, unsaved: bool) {
 /// live when it lands in a note, and BOARD_CLIP keeps that text with the
 /// nodes behind it for ⌘V on any board.
 ///
-/// ⚠️ nodes with no caption copy as no text, and the clipboard is written
+/// ⚠️ loose arrow ends alone copy as no text, and the clipboard is written
 /// anyway, empty: left alone it would still hold what was copied before, and
 /// ⌘V — here or in a note — would paste that instead of these nodes.
 fn copy_selection(scene: &Scene) {
@@ -2491,7 +2503,7 @@ struct ToolRail {
 }
 
 /// The design's rail: select, a shapes flyout (rect · ellipse · triangle),
-/// arrow, line, pen, text, then image and frame.
+/// arrow, pen, text, then frame. A plain line is the arrow's: straight, no head.
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
     Tool(Tool),
@@ -2500,12 +2512,11 @@ enum Slot {
 }
 
 // no image tool: pictures come in by paste or by dropping files on the board
-const RAIL: [Slot; 9] = [
+const RAIL: [Slot; 8] = [
     Slot::Tool(Tool::Select),
     Slot::Shapes,
     Slot::Sep,
     Slot::Tool(Tool::Arrow),
-    Slot::Tool(Tool::Line),
     Slot::Tool(Tool::Pen),
     Slot::Tool(Tool::Text),
     Slot::Sep,
@@ -3686,6 +3697,106 @@ mod tests {
         for (tool, ..) in TOOLS {
             assert_eq!(stays_armed(tool), tool == Tool::Pen, "{tool:?}");
         }
+    }
+
+    /// A click on the board's name names it, as the note's does: ⏎ renames
+    /// the file, and the board stays open under the new name.
+    #[test]
+    fn a_board_is_renamed_from_its_own_name() {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        use freya_testing::prelude::*;
+
+        let root = std::env::temp_dir().join(format!("synapso-board-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("untitled.canvas"), "{}").unwrap();
+        let held = Rc::new(Cell::new(None::<crate::app::App>));
+        let (mut r, _) = TestingRunner::new(
+            {
+                let (held, root) = (held.clone(), root.clone());
+                move || {
+                    let app = use_provide_context(|| {
+                        let app = crate::note::find_tests::shell(&root);
+                        let mut canvas = app.canvas;
+                        canvas.set("untitled.canvas".into());
+                        app
+                    });
+                    held.set(Some(app));
+                    let rel = app.canvas.read().clone();
+                    rect().expanded().child(Board { rel, rev: 0 })
+                }
+            },
+            (900., 600.).into(),
+            |_| {},
+            1.0,
+        );
+        let settle = |r: &mut TestingRunner| {
+            r.handle_events_immediately();
+            r.sync_and_update();
+            r.poll(Duration::from_millis(5), Duration::from_millis(60));
+        };
+        settle(&mut r);
+        let app = held.get().expect("rendered");
+        let name = r
+            .find(|node, el| {
+                (Label::try_downcast(el)?.text == "untitled").then(|| node.layout().area.center())
+            })
+            .expect("the board shows its name");
+        r.click_cursor((f64::from(name.x), f64::from(name.y)));
+        settle(&mut r);
+        assert_eq!(app.naming.peek().as_deref(), Some("untitled.canvas"));
+        r.write_text("plano");
+        settle(&mut r);
+        r.press_key(Key::Named(NamedKey::Enter));
+        settle(&mut r);
+        assert!(root.join("plano.canvas").exists(), "renamed on disk");
+        assert!(!root.join("untitled.canvas").exists());
+        assert_eq!(*app.canvas.peek(), "plano.canvas");
+        assert_eq!(*app.naming.peek(), None);
+        drop(r);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An arrow to a box that sits on a panel is on the panel too: the panel
+    /// is under the box, so it can't be over the arrow that reaches it.
+    #[test]
+    fn an_arrow_into_a_panel_is_drawn_over_the_panel() {
+        let edge = vault::Edge {
+            id: "e".into(),
+            from_node: "out".into(),
+            to_node: "in".into(),
+            color: Some("1".into()),
+            // whole pixels of it at `at`, no blended edge
+            stroke_width: Some(4.),
+            ..vault::Edge::default()
+        };
+        let out = rect_node("out", 20., 80., 60., 40.);
+        let panel = rect_node("panel", 150., 20., 300., 160.);
+        let inner = rect_node("in", 300., 80., 60., 40.);
+        let red = kcolor(synapso_core::color::canvas("1").unwrap());
+        // level with both boxes: a straight run, at y 100
+        let at = KPoint::new(220., 100.);
+        let stacked = |nodes: Vec<vault::Node>| {
+            let canvas = vault::Canvas {
+                nodes,
+                edges: vec![edge.clone()],
+                ..Default::default()
+            };
+            pixel(&mut painted(canvas, 500, 200), at)
+        };
+        assert_eq!(
+            stacked(vec![out.clone(), panel.clone(), inner.clone()]),
+            red,
+            "the arrow shows on the panel"
+        );
+        assert_eq!(
+            stacked(vec![panel.clone(), inner.clone(), out.clone()]),
+            red,
+            "whichever end is on top"
+        );
+        // a box brought over both ends still covers it
+        assert_ne!(stacked(vec![out, inner, panel]), red);
     }
 
     /// A link's name sits on the link's layer: a box over the line covers the

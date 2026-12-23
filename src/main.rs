@@ -629,6 +629,8 @@ pub fn toggle_theme(app: App) {
 }
 
 /// ⌘N: a note in the open note's folder, opened with its name ready to type.
+/// One still unnamed and empty there is the new one, not left behind for
+/// another (`vault::untitled`).
 pub fn new_note(app: App, folder: Option<String>) {
     // the new one takes a pane: not over an edit that is on screen only, and
     // not after the file is made (a retry would make `untitled-2`)
@@ -639,11 +641,10 @@ pub fn new_note(app: App, folder: Option<String>) {
     let folder = folder.unwrap_or_else(|| index::parent_folder(&app.note.read()));
     let dir = root.join(&folder);
     let _ = std::fs::create_dir_all(&dir);
-    let path = synapso_core::vault::unique_path(&dir, "untitled", "md");
-    if synapso_core::vault::write(&path, "").is_err() {
+    let Ok(path) = synapso_core::vault::untitled(&dir, "md") else {
         app.toast("could not create a note", folder, None);
         return;
-    }
+    };
     app.reindex();
     let rel = index::rel_of(&root, &path);
     app.open(&rel);
@@ -662,10 +663,10 @@ pub fn new_canvas(app: App, folder: Option<String>) {
     let folder = folder.unwrap_or_else(|| index::parent_folder(&app.note.read()));
     let dir = root.join(&folder);
     let _ = std::fs::create_dir_all(&dir);
-    let path = synapso_core::vault::unique_path(&dir, "untitled", "canvas");
-    if synapso_core::vault::write(&path, "{}").is_err() {
+    let Ok(path) = synapso_core::vault::untitled(&dir, "canvas") else {
+        app.toast("could not create a canvas", folder, None);
         return;
-    }
+    };
     app.reindex();
     let rel = index::rel_of(&root, &path);
     app.open(&rel);

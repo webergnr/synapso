@@ -45,7 +45,6 @@ pub enum Tool {
     Text,
     Frame,
     Arrow,
-    Line,
 }
 
 /// What a pointer gesture is currently doing.
@@ -97,7 +96,6 @@ enum Drag {
     Connect {
         from: String,
         cur: Point,
-        arrow: bool,
     },
     /// The selected edge's middle, dragged: the line bends through it.
     Bend {
@@ -647,11 +645,10 @@ impl Scene {
         }
         let rect = Rect::new(0.0, 0.0, 1.0, 1.0);
         match tool {
-            Tool::Arrow | Tool::Line => Some(Template::Edge(vault::Edge {
+            Tool::Arrow => Some(Template::Edge(vault::Edge {
                 id: TEMPLATE_ID.to_string(),
                 from_node: TEMPLATE_ID.to_string(),
                 to_node: TEMPLATE_ID.to_string(),
-                to_end: (tool == Tool::Line).then(|| "none".to_string()),
                 ..vault::Edge::default()
             })),
             Tool::Frame | Tool::Pen | Tool::Select => None,
@@ -728,9 +725,8 @@ impl Scene {
 
     /// A new edge takes what its tool's template wears: colour, width,
     /// route, dash and both heads.
-    fn dress_edge(&self, edge: &mut vault::Edge, arrow: bool) {
-        let tool = if arrow { Tool::Arrow } else { Tool::Line };
-        let Some(Template::Edge(t)) = self.next.get(&tool) else {
+    fn dress_edge(&self, edge: &mut vault::Edge) {
+        let Some(Template::Edge(t)) = self.next.get(&Tool::Arrow) else {
             return;
         };
         edge.color = t.color.clone();
@@ -844,17 +840,35 @@ impl Scene {
 
     /// The edge under `world`, within a tolerance that is constant on screen —
     /// a 6px reach at any zoom, because that is what the pointer is.
-    fn hit_edge(&self, world: Point) -> Option<String> {
+    /// What a press at `world` is on: the topmost node there, or an edge
+    /// drawn over it (`Canvas::edge_layers`) or over nothing. ⚠️ an edge's own
+    /// ends win over it: near the face it leaves by, the press is the node's.
+    fn hit_at(&self, world: Point) -> Option<Selection> {
         let reach = 6.0 / self.view.zoom;
+        let node = self.canvas.hit(world);
+        // the stack only matters with a node there to be over
+        let stack = node.map(|n| {
+            let place = self.canvas.nodes.iter().position(|m| m.id == n.id);
+            (n, place, self.canvas.edge_layers())
+        });
+        let over = |i: usize, edge: &vault::Edge| {
+            stack.as_ref().is_none_or(|(n, place, layers)| {
+                n.id != edge.from_node && n.id != edge.to_node && layers[i] > *place
+            })
+        };
         self.canvas
             .edges
             .iter()
+            .enumerate()
             .rev()
-            .find(|edge| {
-                self.edge_points(edge)
-                    .is_some_and(|line| distance_to_path(&line, world) <= reach)
+            .find(|(i, edge)| {
+                over(*i, edge)
+                    && self
+                        .edge_points(edge)
+                        .is_some_and(|line| distance_to_path(&line, world) <= reach)
             })
-            .map(|edge| edge.id.clone())
+            .map(|(_, edge)| Selection::Edge(edge.id.clone()))
+            .or_else(|| node.map(|n| Selection::Node(n.id.clone())))
     }
 
     /// The edge as a polyline in world coordinates — the same geometry the
@@ -1061,11 +1075,7 @@ impl Scene {
             }
             Event::Menu(screen) => {
                 let world = self.view.to_world(screen);
-                let target = self
-                    .canvas
-                    .hit(world)
-                    .map(|n| Selection::Node(n.id.clone()))
-                    .or_else(|| self.hit_edge(world).map(Selection::Edge));
+                let target = self.hit_at(world);
                 if let Some(target) = &target {
                     // right-clicking something already in a group selection
                     // keeps the group — the menu is about all of it
@@ -1177,12 +1187,11 @@ impl Scene {
             });
             return Outcome::None;
         }
-        if let Some(arrow) = connector_arrow(tool) {
+        if tool == Tool::Arrow {
             if let Some(node) = self.canvas.hit(world) {
                 self.drag = Some(Drag::Connect {
                     from: node.id.clone(),
                     cur: world,
-                    arrow,
                 });
             }
             return Outcome::None;
@@ -1380,11 +1389,9 @@ impl Scene {
                 return Under::Handle(handle);
             }
         }
-        if let Some(node) = self.canvas.hit(world) {
-            return Under::Node(node.id.clone());
-        }
-        match self.hit_edge(world) {
-            Some(id) => Under::Edge(id),
+        match self.hit_at(world) {
+            Some(Selection::Node(id)) => Under::Node(id),
+            Some(Selection::Edge(id)) => Under::Edge(id),
             None => Under::Nothing,
         }
     }
@@ -1656,7 +1663,7 @@ impl Scene {
                 }
                 Outcome::Created { edit }
             }
-            Some(Drag::Connect { from, arrow, .. }) => {
+            Some(Drag::Connect { from, .. }) => {
                 match self.canvas.hit(world).map(|n| n.id.clone()) {
                     // ⚠️ no `fromSide`/`toSide`: written at creation they are
                     // never recomputed, so the arrow keeps leaving by the face
@@ -1668,10 +1675,9 @@ impl Scene {
                             id: id.clone(),
                             from_node: from,
                             to_node: to,
-                            to_end: (!arrow).then(|| "none".to_string()),
                             ..vault::Edge::default()
                         };
-                        self.dress_edge(&mut edge, arrow);
+                        self.dress_edge(&mut edge);
                         self.canvas.edges.push(edge);
                         self.select_one(Selection::Edge(id));
                         Outcome::Created { edit: false }
@@ -1688,10 +1694,9 @@ impl Scene {
                             id: id.clone(),
                             from_node: from,
                             to_node: to,
-                            to_end: (!arrow).then(|| "none".to_string()),
                             ..vault::Edge::default()
                         };
-                        self.dress_edge(&mut edge, arrow);
+                        self.dress_edge(&mut edge);
                         self.canvas.edges.push(edge);
                         self.select_one(Selection::Edge(id));
                         Outcome::Created { edit: false }
@@ -2041,8 +2046,9 @@ impl Scene {
     /// `Message::Follow` already knows how to walk back here. A picture card is
     /// the exception: it copies as `![](file)`, so it lands as the picture.
     ///
-    /// A node with no caption has nothing to be referred to by, so it is left
-    /// out of the text; the nodes themselves still travel in [`copied_nodes`].
+    /// A node with no caption goes by what it is (`rectangle`): the id is what
+    /// the mention follows, the words after `|` are only what a note shows.
+    /// The nodes themselves travel in [`copied_nodes`].
     pub fn copy_text(&self) -> Option<String> {
         let lines: Vec<String> = self
             .selected
@@ -2066,13 +2072,20 @@ impl Scene {
                     // so the two branches do not collide; dedupe on merge.
                     let caption = node.caption();
                     let caption = caption.split_whitespace().collect::<Vec<_>>().join(" ");
-                    (!caption.is_empty()).then(|| {
-                        // Carry the board as identity: a caption-only mention
-                        // changes meaning as soon as another canvas is open.
-                        // The alias keeps what the note shows as just the card's
-                        // caption rather than exposing the routing syntax.
-                        format!("[[canvas: {}#id:{id}|{caption}]]", self.name())
-                    })
+                    let caption = match node.shape() {
+                        // a loose arrow end is its arrow's, not a thing to name
+                        Shape::Point => return None,
+                        // the text a drawing holds is a stand-in, not its name
+                        Shape::Draw => "drawing",
+                        Shape::Rect if caption.is_empty() => "rectangle",
+                        shape if caption.is_empty() => shape.as_str(),
+                        _ => &caption,
+                    };
+                    // Carry the board as identity: a caption-only mention
+                    // changes meaning as soon as another canvas is open.
+                    // The alias keeps what the note shows as just the card's
+                    // caption rather than exposing the routing syntax.
+                    Some(format!("[[canvas: {}#id:{id}|{caption}]]", self.name()))
                 }
                 // an edge has no reference of its own — its name is all there is
                 Selection::Edge(id) => {
@@ -2460,15 +2473,6 @@ fn tool_shape(icon: Tool) -> Option<Shape> {
     })
 }
 
-/// Arrow and line both make edges; only the head differs.
-fn connector_arrow(icon: Tool) -> Option<bool> {
-    match icon {
-        Tool::Arrow => Some(true),
-        Tool::Line => Some(false),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2495,7 +2499,6 @@ mod tests {
             Tool::Text,
             Tool::Frame,
             Tool::Arrow,
-            Tool::Line,
         ] {
             assert_ne!(
                 tool_shape(tool),
@@ -3467,15 +3470,48 @@ mod tests {
         assert_eq!(scene.canvas.nodes.len(), 2, "and both boxes stayed");
     }
 
+    /// The one connector tool draws a plain line too: straight, no head.
     #[test]
-    fn the_line_tool_writes_an_edge_with_no_head() {
+    fn the_arrow_tool_set_straight_and_headless_draws_a_line() {
         let mut scene = scene_with(vec![
             node("1", Shape::Rect, 0.0, 0.0, 100.0, 40.0),
             node("2", Shape::Rect, 300.0, 0.0, 100.0, 40.0),
         ]);
-        scene.handle(Event::Pressed(Point::new(20.0, 20.0), 1), Tool::Line);
-        scene.handle(Event::Released(Point::new(320.0, 20.0)), Tool::Line);
-        assert!(!scene.canvas.edges[0].has_arrow());
+        scene.with_next(Tool::Arrow, |s| {
+            s.set_route(vault::Route::Straight);
+            s.toggle_arrow(End::To);
+        });
+        scene.handle(Event::Pressed(Point::new(20.0, 20.0), 1), Tool::Arrow);
+        scene.handle(Event::Released(Point::new(320.0, 20.0)), Tool::Arrow);
+        let line = &scene.canvas.edges[0];
+        assert!(!line.has_arrow());
+        assert_eq!(line.route(), vault::Route::Straight);
+    }
+
+    /// The line over a panel is what a press on it takes, as it is what shows.
+    #[test]
+    fn a_press_on_an_arrow_over_a_panel_takes_the_arrow() {
+        let mut scene = scene_with(vec![
+            node("panel", Shape::Rect, 200.0, 0.0, 400.0, 200.0),
+            node("out", Shape::Rect, 0.0, 80.0, 60.0, 40.0),
+            node("in", Shape::Rect, 400.0, 80.0, 60.0, 40.0),
+        ]);
+        scene.canvas.edges.push(vault::Edge {
+            id: "e".into(),
+            from_node: "out".into(),
+            to_node: "in".into(),
+            ..vault::Edge::default()
+        });
+        let line = Point::new(300.0, 100.0);
+        assert_eq!(scene.under(line), Under::Edge("e".into()));
+        let beside = Point::new(300.0, 150.0);
+        assert_eq!(scene.under(beside), Under::Node("panel".into()));
+        // the box it reaches keeps its own face
+        let face = Point::new(403.0, 100.0);
+        assert_eq!(scene.under(face), Under::Node("in".into()));
+        // the panel brought to the front covers the line, and takes the press
+        scene.restack("panel", true);
+        assert_eq!(scene.under(line), Under::Node("panel".into()));
     }
 
     /// ⚠️ The bug the culling had: a curve's controls push it past the box of
@@ -4066,17 +4102,42 @@ mod tests {
         assert_eq!((n.shape(), n.caption()), (Shape::Label, "from a note"));
     }
 
-    /// Nodes with no caption copy as no text: board ⌘C writes an empty
-    /// clipboard, and an empty clipboard is still that copy.
+    /// Any node can be referred to from a note: one with no caption goes by
+    /// what it is, and its id is what the mention follows.
     #[test]
-    fn a_copy_of_unnamed_nodes_pastes_them_back() {
-        let mut scene = scene_with(vec![node("1", Shape::Ellipse, 0.0, 0.0, 80.0, 80.0)]);
-        scene.selected = vec![Selection::Node("1".into())];
-        assert_eq!(scene.copy_text(), None);
-        let nodes = scene.copied_nodes();
-        scene.paste_text(Point::new(0.0, 300.0), "", ("", &nodes), None);
-        assert_eq!(scene.canvas.nodes.len(), 2);
-        assert_eq!(scene.canvas.nodes[1].shape(), Shape::Ellipse);
+    fn a_node_with_no_caption_copies_as_a_mention_of_its_shape() {
+        let mut frame = node("3", Shape::Frame, 200.0, 0.0, 80.0, 80.0);
+        frame.label = None;
+        let stroke = vault::Node::drawing(
+            "4".into(),
+            Rect::new(0.0, 200.0, 50.0, 250.0),
+            vec![[0.0, 0.0], [1.0, 1.0]],
+        );
+        let mut scene = scene_with(vec![
+            node("1", Shape::Rect, 0.0, 0.0, 80.0, 80.0),
+            node("2", Shape::Ellipse, 100.0, 0.0, 80.0, 80.0),
+            frame,
+            stroke,
+        ]);
+        let board = scene.name();
+        for (id, word) in [
+            ("1", "rectangle"),
+            ("2", "ellipse"),
+            ("3", "frame"),
+            ("4", "drawing"),
+        ] {
+            scene.selected = vec![Selection::Node(id.into())];
+            assert_eq!(
+                scene.copy_text(),
+                Some(format!("[[canvas: {board}#id:{id}|{word}]]"))
+            );
+        }
+        // and pasted back on the board it is still the node
+        scene.selected = vec![Selection::Node("2".into())];
+        let (written, nodes) = (scene.copy_text().unwrap(), scene.copied_nodes());
+        scene.paste_text(Point::new(0.0, 300.0), &written, (&written, &nodes), None);
+        assert_eq!(scene.canvas.nodes.len(), 5);
+        assert_eq!(scene.canvas.nodes[4].shape(), Shape::Ellipse);
     }
 
     /// The clipboard carries no provenance: text copied out of a note is
@@ -4157,7 +4218,7 @@ mod tests {
         );
         assert_eq!(scene.selected, vec![Selection::Node("1".into())]);
         assert!(scene.next_styleable(Tool::Text).label);
-        assert!(scene.next_styleable(Tool::Line).edges);
+        assert!(scene.next_styleable(Tool::Arrow).edges);
         assert_eq!(scene.next_styleable(Tool::Pen), Styleable::default());
 
         // a label from the text tool wears it
@@ -4178,16 +4239,12 @@ mod tests {
         scene.handle(Event::Released(Point::new(760.0, 740.0)), Tool::Rect);
         assert_eq!(scene.canvas.nodes.last().unwrap().color, None);
 
-        // an arrow wears the arrow's, a line keeps its own
+        // an arrow wears the arrow's
         scene.handle(Event::Pressed(Point::new(20.0, 20.0), 1), Tool::Arrow);
         scene.handle(Event::Released(Point::new(320.0, 20.0)), Tool::Arrow);
         let edge = scene.canvas.edges.last().unwrap();
         assert!(edge.dashed() && !edge.has_arrow());
         assert_eq!(edge.route(), vault::Route::Elbow);
-        scene.handle(Event::Pressed(Point::new(20.0, 20.0), 1), Tool::Line);
-        scene.handle(Event::Released(Point::new(320.0, 20.0)), Tool::Line);
-        let line = scene.canvas.edges.last().unwrap();
-        assert!(!line.dashed() && !line.has_arrow());
     }
 
     #[test]
