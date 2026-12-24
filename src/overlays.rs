@@ -657,13 +657,14 @@ enum Cmd {
     Folders,
     Save,
     Rename,
+    RenameCanvas,
     Delete,
     Reload,
     Search,
     Trash,
 }
 
-const CMDS: [(Cmd, &str, &str, &str); 15] = [
+const CMDS: [(Cmd, &str, &str, &str); 16] = [
     (Cmd::NewNote, "cmd", "new note", "⌘N"),
     (Cmd::NewCanvas, "cmd", "new canvas", ""),
     (Cmd::NewFolder, "cmd", "new folder", ""),
@@ -676,6 +677,7 @@ const CMDS: [(Cmd, &str, &str, &str); 15] = [
     (Cmd::Search, "cmd", "search the vault", "⌘⇧F"),
     (Cmd::Save, "cmd", "save now", "⌘S"),
     (Cmd::Rename, "cmd", "rename this note…", ""),
+    (Cmd::RenameCanvas, "cmd", "rename this canvas…", ""),
     (Cmd::Delete, "cmd", "delete this note", ""),
     (Cmd::Reload, "cmd", "reload vault", ""),
     (Cmd::Trash, "cmd", "trash…", ""),
@@ -710,6 +712,15 @@ fn run(app: App, cmd: Cmd) {
         Cmd::Rename => {
             let mut naming = app.naming;
             naming.set(Some(app.note.read().clone()));
+        }
+        Cmd::RenameCanvas => {
+            let rel = app.canvas.read().clone();
+            if !rel.is_empty() {
+                // on screen first: its name is typed on the board
+                app.open(&rel);
+                let mut naming = app.naming;
+                naming.set(Some(rel));
+            }
         }
         Cmd::Delete => {
             let n = app.note.read().clone();

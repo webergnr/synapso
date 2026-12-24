@@ -70,18 +70,12 @@ pub fn spans(line: &str) -> Vec<(Range<usize>, Style)> {
             }
         }
         // [label](url): the label reads as the link, the machinery fades
-        if b[i] == b'[' {
-            if let Some(close) = find(b, i + 1, b"]") {
-                if at(b, close + 1, b"(") {
-                    if let Some(paren) = find(b, close + 2, b")") {
-                        out.push((i..i + 1, Style::Marker));
-                        out.push((i + 1..close, Style::Link));
-                        out.push((close..paren + 1, Style::Marker));
-                        i = paren + 1;
-                        continue;
-                    }
-                }
-            }
+        if let Some((close, paren)) = link_from(b, i) {
+            out.push((i..i + 1, Style::Marker));
+            out.push((i + 1..close, Style::Link));
+            out.push((close..paren + 1, Style::Marker));
+            i = paren + 1;
+            continue;
         }
         for (delimiter, style) in PAIRS {
             let d = delimiter.as_bytes();
@@ -152,6 +146,72 @@ fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|p| p + from)
+}
+
+/// The `[label](url)` whose bracket opens at `i`: where its `]` and its `)`
+/// are. Both pairs are matched, so `[see [1] here](u)` is one link, and an
+/// address may hold a pair of its own (`/Foo_(bar)`).
+///
+/// ⚠️ a link holds no link: with one inside, these brackets are prose around
+/// it (`[third party, [Benway](u), a rival]`), and the inner one wins.
+fn link_from(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let close = matching(b, i, b'[', b']')?;
+    let paren = matching(b, close + 1, b'(', b')')?;
+    let holds_one = (i + 1..close).any(|j| {
+        at(b, j, b"[[")
+            || (b[j - 1] != b'!'
+                && matching(b, j, b'[', b']').is_some_and(|c| {
+                    c < close && matching(b, c + 1, b'(', b')').is_some_and(|p| p < close)
+                }))
+    });
+    (!holds_one).then_some((close, paren))
+}
+
+/// Where the pair that opens at `i` closes, the pairs inside it skipped.
+fn matching(b: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
+    if b.get(i) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0;
+    b[i..]
+        .iter()
+        .position(|c| {
+            depth += i32::from(*c == open) - i32::from(*c == close);
+            depth == 0
+        })
+        .map(|n| i + n)
+}
+
+/// The web address under byte `cursor`: a `[label](https://…)`'s, wherever on
+/// the link it is, or a bare one's. Only `http` and `https`: this is what a
+/// click hands to the system to open.
+pub fn url_at(line: &str, cursor: usize) -> Option<&str> {
+    let b = line.as_bytes();
+    let web = |url: &&str| {
+        let url = url.to_ascii_lowercase();
+        url.starts_with("http://") || url.starts_with("https://")
+    };
+    let link = (0..b.len()).find_map(|i| {
+        let (close, paren) = link_from(b, i)?;
+        // `(url "a title")`: the address is the first word
+        let url = line[close + 2..paren].split_whitespace().next()?;
+        (i..=paren).contains(&cursor).then_some(url)
+    });
+    if link.is_some() {
+        return link.filter(web);
+    }
+    // a bare one: the word under the cursor, from its `http` to what ends it
+    let from = line.get(..cursor)?.rfind(char::is_whitespace);
+    let word = &line[from.map_or(0, |w| w + 1)..];
+    let start = from.map_or(0, |w| w + 1) + word.find("http")?;
+    let url = line[start..]
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | ')' | ']' | '`'))
+        .next()?
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+    (start..start + url.len())
+        .contains(&cursor)
+        .then_some(url)
+        .filter(web)
 }
 
 /// One line as it is actually laid out: the markers that vanish are drawn at
@@ -346,6 +406,35 @@ mod tests {
         );
     }
 
+    /// A link's words never start before its own bracket: prose in brackets
+    /// around a link stays prose (`[third party, [Benway](u), a rival]`).
+    #[test]
+    fn brackets_around_a_link_are_not_the_link() {
+        let link = |label, tail| {
+            vec![
+                ("[", Style::Marker),
+                (label, Style::Link),
+                (tail, Style::Marker),
+            ]
+        };
+        assert_eq!(
+            styled("[third party, [Benway](https://b.com/x), a rival]: from"),
+            link("Benway", "](https://b.com/x)")
+        );
+        // the outer brackets have a target too: a link holds no link, the inner wins
+        assert_eq!(styled("[a [b](u) c](v)"), link("b", "](u)"));
+        // brackets that link nowhere are part of the words
+        assert_eq!(styled("[see [1] here](u)"), link("see [1] here", "](u)"));
+        // a mention inside is still the mention
+        assert_eq!(styled("[a [[note]] b](u)"), vec![("[[note]]", Style::Link)]);
+        // and an address may hold a pair of its own
+        assert_eq!(
+            styled("[wiki](https://e.org/Foo_(bar)) after"),
+            link("wiki", "](https://e.org/Foo_(bar))")
+        );
+        assert!(styled("[never closed (at all").is_empty());
+    }
+
     #[test]
     fn stripping_leaves_the_words_and_takes_the_syntax() {
         assert_eq!(strip("a **b** and `c`"), "a b and c");
@@ -429,6 +518,31 @@ mod tests {
         assert_eq!(of("~~gone~~"), vec![("gone".into(), Decoration::Strike)]);
         // bold and italic are a per-span style's to draw; nothing to paint
         assert!(of("**b** and *i*").is_empty());
+    }
+
+    #[test]
+    fn a_click_finds_the_web_address_under_it() {
+        let line = "[third, [Benway](https://b.com/x)] e https://e.org/y. fim";
+        let at = |word: &str| url_at(line, line.find(word).unwrap() + 1);
+        assert_eq!(at("Benway"), Some("https://b.com/x"));
+        assert_eq!(at("b.com"), Some("https://b.com/x"), "on its syntax too");
+        assert_eq!(
+            at("e.org"),
+            Some("https://e.org/y"),
+            "without the full stop"
+        );
+        assert_eq!(at("third"), None, "the brackets around it are prose");
+        assert_eq!(at("fim"), None);
+        assert_eq!(url_at(line, line.len()), None);
+        // the address, and not the title after it
+        assert_eq!(url_at("[a](http://x \"t\")", 1), Some("http://x"));
+        // nothing but the web is handed to the system
+        assert_eq!(url_at("[a](file:///etc/passwd)", 1), None);
+        assert_eq!(url_at("[a](notes/plan.md)", 1), None);
+        // bytes, not chars, and a cursor inside one answers nothing
+        assert_eq!(url_at("ação http://x", 8), Some("http://x"));
+        assert_eq!(url_at("ação", 2), None);
+        assert_eq!(url_at("", 0), None);
     }
 
     #[test]

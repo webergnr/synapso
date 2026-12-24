@@ -142,6 +142,16 @@ thread_local! {
     /// The open note's "write now": switching notes, flipping the theme and
     /// closing the window all call it while the pane is still alive.
     static FLUSH: std::cell::RefCell<Option<Flush>> = const { std::cell::RefCell::new(None) };
+    /// The last ⌘C in a note: see [`last_copy`].
+    static COPIED: std::cell::RefCell<Option<(String, String, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The last ⌘C in a note, until a ⌘X: the note, the words, and whether they
+/// were all of it. The clipboard carries no provenance, so the board's ⌘V quotes
+/// the note only while the clipboard still holds these words
+/// (`Scene::paste_text`).
+pub fn last_copy() -> Option<(String, String, bool)> {
+    COPIED.with(|c| c.borrow().clone())
 }
 
 /// Says why, when the write failed and the edit is still on screen only (a
@@ -201,7 +211,8 @@ impl Component for NotePane {
         // which re-scroll the pin's settle timer belongs to: only the latest
         // lets go
         let mut pin_gen = use_state(|| 0u64);
-        // each fenced block's sideways scroll, by its place among the blocks
+        // each fenced block's and table's sideways scroll, by its place
+        // among them (`sideways_blocks`)
         let mut code_x = use_state(std::collections::HashMap::<usize, f32>::new);
         // the block under the pointer: its scrollbar shows, as the app's do
         let code_hover = use_state(|| None::<usize>);
@@ -393,6 +404,19 @@ impl Component for NotePane {
                 {
                     return;
                 }
+                // a page is a view of the note less two lines, so the eye
+                // keeps its place. The caret stays, as it does on the Mac: the
+                // next key typed brings the view back to it
+                if let Key::Named(k @ (NamedKey::PageUp | NamedKey::PageDown)) = e.key {
+                    let page = (*view_h.read() - PAGE_KEEP).max(PAGE_KEEP) as i32;
+                    let (_, y): (i32, i32) = scroll.into();
+                    scroll.scroll_to_y(if k == NamedKey::PageUp {
+                        y + page
+                    } else {
+                        y - page
+                    });
+                    return;
+                }
                 // a chord the editor doesn't own is never text
                 if crate::ctrl(&e)
                     && matches!(e.key, Key::Character(_))
@@ -461,6 +485,20 @@ impl Component for NotePane {
                     publish(&editable);
                     touch();
                     return;
+                }
+                // the editor's ⌘C writes the words; where they came from is
+                // ours to keep, for the board's ⌘V (`last_copy`). ⚠️ not ⌘X:
+                // cut words are no longer in the note, and a quote of them
+                // would be stale the moment it lands — they paste as a label
+                if crate::ctrl(&e) && e.code == Code::KeyX {
+                    COPIED.with(|c| *c.borrow_mut() = None);
+                }
+                if crate::ctrl(&e) && e.code == Code::KeyC {
+                    let ed = editable.editor().read();
+                    if let Some(words) = ed.get_selected_text() {
+                        let whole = ed.get_selection_range() == Some((0, ed.len_utf16_cu()));
+                        COPIED.with(|c| *c.borrow_mut() = Some((rel.clone(), words, whole)));
+                    }
                 }
                 // ⌘←/⌘→/⌘↑/⌘↓ are the Mac's Home/End
                 let (key, modifiers) =
@@ -598,31 +636,45 @@ impl Component for NotePane {
                 .map(|i| ed.get_visible_selection(EditorLine::Paragraph(i)))
                 .collect()
         };
-        // a code line wider than the sheet scrolls sideways with its block
-        // (CB-001), and the caret pulls its block along when it moved past
-        // an edge. A scroll the wheel made stays until the caret moves.
-        let code_w = *width.read() - PAD_LEFT - PAD_RIGHT - 2. * CODE_PAD;
-        let blocks = code_blocks(&kinds);
-        let mut wide = std::collections::HashMap::<usize, f32>::new();
-        for (line, block) in lines.iter().zip(&blocks) {
+        // a code line or table row wider than the sheet scrolls sideways
+        // with its block (CB-001), and the caret pulls its block along when
+        // it moved past an edge. A scroll the wheel made stays until the
+        // caret moves.
+        let sheet_w = *width.read() - PAD_LEFT - PAD_RIGHT;
+        let blocks = sideways_blocks(&kinds);
+        // each block's widest line, and the window it shows through. A
+        // table's folded cells can need more than its widest row
+        let mut wide = std::collections::HashMap::<usize, (f32, f32)>::new();
+        let mut tables = std::collections::HashMap::<usize, Vec<&str>>::new();
+        for ((line, block), kind) in lines.iter().zip(&blocks).zip(&kinds) {
             if let Some(b) = block {
-                let w = wide.entry(*b).or_default();
-                *w = w.max(cells(line) as f32 * advance(12.));
+                let table = matches!(kind, Kind::Table | Kind::TableRule);
+                let pad = if table { TABLE_PAD } else { CODE_PAD };
+                let w = wide.entry(*b).or_insert((0., sheet_w - 2. * pad));
+                w.0 = w.0.max(cells(line) as f32 * advance(12.));
+                if table {
+                    tables.entry(*b).or_default().push(line);
+                }
             }
         }
-        // how far each block that doesn't fit scrolls
-        let room: std::collections::HashMap<usize, f32> = wide
+        for (b, rows) in tables {
+            if let Some(w) = wide.get_mut(&b) {
+                w.0 = w.0.max(folded_width(&rows));
+            }
+        }
+        // how far each block that doesn't fit scrolls, and its window
+        let room: std::collections::HashMap<usize, (f32, f32)> = wide
             .into_iter()
-            .filter_map(|(b, w)| sideways_max(w, code_w).map(|max| (b, max)))
+            .filter_map(|(b, (w, win))| sideways_max(w, win).map(|max| (b, (max, win))))
             .collect();
         if followed.get() != Some((cursor_row, cursor_col)) {
             followed.set(Some((cursor_row, cursor_col)));
             if let (Some(Some(b)), Some(line)) = (blocks.get(cursor_row), lines.get(cursor_row))
-                && let Some(max) = room.get(b)
+                && let Some((max, win)) = room.get(b)
             {
                 let x = cells(&line[..byte_at(line, cursor_col)]) as f32 * advance(12.);
                 let off = code_x.peek().get(b).copied().unwrap_or(0.).min(*max);
-                let to = reveal(off, x, code_w).clamp(0., *max);
+                let to = reveal(off, x, *win).clamp(0., *max);
                 if to != off {
                     code_x.write().insert(*b, to);
                 }
@@ -632,12 +684,12 @@ impl Component for NotePane {
             .iter()
             .map(|b| {
                 let b = (*b)?;
-                let max = *room.get(&b)?;
+                let (max, win) = *room.get(&b)?;
                 Some(Sideways {
                     block: b,
                     offset: code_x.read().get(&b).copied().unwrap_or(0.).min(max),
                     max,
-                    width: code_w + max,
+                    width: win + max,
                     hovered: *code_hover.read() == Some(b),
                 })
             })
@@ -718,6 +770,7 @@ impl Component for NotePane {
                 // only the lines on screen are built and laid out; the rest are
                 // just heights, computed from the mono advance
                 let sheet = Rc::new(Sheet {
+                    root: app.root(),
                     lines: lines
                         .iter()
                         .map(|l| l.trim_end_matches('\r').to_string())
@@ -899,6 +952,7 @@ impl Component for NotePane {
                                         cursor: cursor.map(|(_, c)| c),
                                         caret: sheet.caret,
                                         touched: sheet.touched,
+                                        picture: item.size - IMAGE_CAPTION,
                                         sideways: sheet.sideways[i],
                                         code_x: sheet.code_x,
                                         code_hover: sheet.code_hover,
@@ -1055,6 +1109,7 @@ fn breadcrumb(app: App, rel: &str, dirty: bool, color: Color) -> impl IntoElemen
             file,
             naming,
             dot: dirty.then_some(color),
+            fit: false,
         }
         .into_element(),
     );
@@ -1098,14 +1153,20 @@ fn breadcrumb(app: App, rel: &str, dirty: bool, color: Color) -> impl IntoElemen
         .child(tag("MD"))
 }
 
+/// Room past the last letter of a name being typed, for the caret.
+const CARET_ROOM: f32 = 4.;
+
 /// The file name in the breadcrumb: a field while it's being named.
 #[derive(PartialEq)]
-struct NameCrumb {
-    rel: String,
-    file: String,
-    naming: bool,
+pub struct NameCrumb {
+    pub rel: String,
+    pub file: String,
+    pub naming: bool,
     /// The unsaved dot, which follows the name.
-    dot: Option<Color>,
+    pub dot: Option<Color>,
+    /// As wide as the name (the board's chip), instead of all that is left
+    /// of the row.
+    pub fit: bool,
 }
 
 impl Component for NameCrumb {
@@ -1151,19 +1212,18 @@ impl Component for NameCrumb {
         } else {
             let rel = self.rel.clone();
             let own = rel.clone();
-            // ⚠️ the field is the flex child and the extension keeps its own
-            // width: with `fill` the field took all 220px and the ".md" was
-            // left none, one character per line
+            // the field is as wide as what is typed, so the extension stays
+            // beside it, up to the room there is: the extension, the dot and
+            // its gap keep theirs
+            let taken = ext.chars().count() as f32 * advance(TEXT_SM)
+                + if self.dot.is_some() { 11. } else { 0. };
+            let typed = value.read().chars().count().max(1) as f32 * advance(TEXT_SM);
+            let wide = (typed + CARET_ROOM).min((*room.read() - taken).max(0.));
             rect()
-                .width(Size::px(
-                    // room holds the dot and its gap too
-                    220f32.min(*room.read() - if self.dot.is_some() { 11. } else { 0. }),
-                ))
                 .horizontal()
-                .content(Content::Flex)
                 .cross_align(Alignment::Center)
                 .child(
-                    rect().width(Size::flex(1.)).overflow(Overflow::Clip).child(
+                    rect().width(Size::px(wide)).overflow(Overflow::Clip).child(
                         Field::new(
                             value,
                             move |v: String| {
@@ -1193,12 +1253,16 @@ impl Component for NameCrumb {
                 .into_element()
         };
         // the whole remaining width of the breadcrumb: that is what bounds the name
+        let fit = self.fit;
         rect()
-            .width(Size::flex(1.))
+            .maybe(!fit, |r| r.width(Size::flex(1.)))
             .horizontal()
             .cross_align(Alignment::Center)
             .spacing(6.)
             .on_sized(move |e: Event<SizedEventData>| {
+                if fit {
+                    return;
+                }
                 let w = e.area.width();
                 if (*room.read() - w).abs() > 0.5 {
                     room.set(w);
@@ -1215,6 +1279,9 @@ impl Component for NameCrumb {
             .into_element()
     }
 }
+
+/// What a page up or down leaves in view of the page before: two lines.
+const PAGE_KEEP: f32 = 2. * TEXT_BASE * 1.55;
 
 const PAD_TOP: f32 = 32.;
 const PAD_BOTTOM: f32 = 24.;
@@ -1338,6 +1405,8 @@ fn to_end(ed: &mut impl TextEditor, extend: bool) {
 /// What the virtual list needs to build any visible line.
 #[derive(PartialEq)]
 struct Sheet {
+    /// The vault, where the lines' pictures are.
+    root: std::path::PathBuf,
     lines: Vec<String>,
     kinds: Vec<Kind>,
     selections: Vec<Option<(usize, usize)>>,
@@ -1353,10 +1422,11 @@ struct Sheet {
     code_hover: State<Option<usize>>,
 }
 
-/// A fenced block wider than the sheet: its lines scroll sideways together.
+/// A fenced block or a table wider than the sheet: its lines scroll
+/// sideways together.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Sideways {
-    /// Its place among the note's blocks, the key of its offset.
+    /// Its place among the note's blocks and tables, the key of its offset.
     block: usize,
     /// How far it is scrolled, and how far it goes.
     offset: f32,
@@ -1370,27 +1440,99 @@ struct Sideways {
 /// A code row's padding on each side.
 const CODE_PAD: f32 = 16.;
 
+/// Where a table row's last words end, in what the table is laid out in
+/// (`width`): the typed text's end on the row being edited, else the end of
+/// its last cell that says anything.
+fn row_ink(t: &rich::TableRow, line: &str, revealed: bool, width: f32) -> f32 {
+    if revealed {
+        return cells(line) as f32 * advance(12.);
+    }
+    let total: usize = t.widths.iter().map(|w| w + 2).sum();
+    let col = |k: usize| {
+        t.widths[..k].iter().map(|w| w + 2).sum::<usize>() as f32 / total.max(1) as f32 * width
+    };
+    let last = t
+        .cells
+        .iter()
+        .take(t.widths.len())
+        .rposition(|c| !c.is_empty());
+    last.map_or(0., |k| {
+        let words = cells(&t.cells[k]) as f32 * advance(12.);
+        let room = (col(k + 1) - col(k) - 2. * TABLE_PAD - words).max(0.);
+        col(k)
+            + words
+            + match t.aligns[k] {
+                TextAlign::Center => room / 2.,
+                TextAlign::Right | TextAlign::End => room,
+                _ => 0.,
+            }
+    })
+}
+
 /// Room past a code line's end, and past the edge the caret crosses: four
 /// columns, so the caret has some of what comes next in view.
 fn code_margin() -> f32 {
     4. * advance(12.)
 }
 
-/// Which fenced block each line is in, counted from the top: a block keeps
-/// its sideways scroll while lines come and go around it.
-fn code_blocks(kinds: &[Kind]) -> Vec<Option<usize>> {
+/// A table row's padding on each side, and a folded cell's.
+const TABLE_PAD: f32 = 10.;
+
+/// Which fenced block or table each line is in, counted from the top in one
+/// sequence, so a fence's key is never a table's: a block keeps its
+/// sideways scroll while lines come and go around it.
+fn sideways_blocks(kinds: &[Kind]) -> Vec<Option<usize>> {
     let mut n = 0usize;
+    let mut prev = Kind::Blank;
     kinds
         .iter()
-        .map(|k| match k {
-            Kind::FenceOpen => {
-                n += 1;
-                Some(n - 1)
-            }
-            Kind::Code | Kind::FenceClose => Some(n.saturating_sub(1)),
-            _ => None,
+        .map(|k| {
+            let b = match k {
+                Kind::FenceOpen => {
+                    n += 1;
+                    Some(n - 1)
+                }
+                Kind::Code | Kind::FenceClose => Some(n.saturating_sub(1)),
+                Kind::Table | Kind::TableRule => {
+                    if !matches!(prev, Kind::Table | Kind::TableRule) {
+                        n += 1;
+                    }
+                    Some(n - 1)
+                }
+                _ => None,
+            };
+            prev = *k;
+            b
         })
         .collect()
+}
+
+/// How wide a folded table's cells must be laid out for none to be cut:
+/// its columns share the row by their widest cell plus two
+/// (`rich::table_row`), so the column with the least room per share sets
+/// it. Counted in mono columns, over rather than under, as `cells` is.
+fn folded_width(rows: &[&str]) -> f32 {
+    // per column: its share, and its widest text in mono columns
+    let mut cols: Vec<(usize, usize)> = Vec::new();
+    for row in rows.iter().filter(|r| !rich::is_table_rule(r)) {
+        for (k, cell) in rich::cells(row).iter().enumerate() {
+            if cols.len() <= k {
+                cols.push((0, 0));
+            }
+            cols[k] = (
+                cols[k].0.max(cell.chars().count()),
+                cols[k].1.max(cells(cell)),
+            );
+        }
+    }
+    let shares: usize = cols.iter().map(|(w, _)| w + 2).sum();
+    cols.iter()
+        .filter(|(_, text)| *text > 0)
+        .map(|(w, text)| {
+            let need = *text as f32 * advance(12.) + 2. * TABLE_PAD;
+            need * shares as f32 / (w + 2) as f32
+        })
+        .fold(0., f32::max)
 }
 
 /// The mono columns a code line takes: one per character, two for the wide
@@ -1568,8 +1710,15 @@ fn line_height(sheet: &Sheet, i: usize, width: f32) -> f32 {
         width.to_bits(),
         scale().to_bits(),
     );
+    // ⚠️ not kept with the rest: it is the file's, which the key doesn't name
+    let picture = if sheet.kinds[i] == Kind::Image {
+        let (_, src) = synapso_core::doc::image_line(sheet.lines[i].trim()).unwrap_or_default();
+        snap(picture_height(&sheet.root.join(src), width))
+    } else {
+        0.
+    };
     if let Some(h) = HEIGHTS.with(|c| c.borrow().get(&key).copied()) {
-        return h;
+        return h + picture;
     }
     // whole device pixels, so a block's rows never start mid-pixel: a
     // background that begins at y.15 antialiases a faint line into every
@@ -1588,7 +1737,7 @@ fn line_height(sheet: &Sheet, i: usize, width: f32) -> f32 {
         }
         c.insert(key, h);
     });
-    h
+    h + picture
 }
 
 /// A line's height from what decides it: the line and its kind, whether the
@@ -1618,7 +1767,8 @@ fn measure_line(kind: Kind, line: &str, revealed: bool, after_blank: bool, width
         Kind::Ordered => 4. + wrap(TEXT_BASE, 1.55, width - 24. - nest(line)),
         Kind::Rule => 22.,
         Kind::Table => TABLE_ROW,
-        Kind::Image => IMAGE_H + 22.,
+        // the picture's own height is `line_height`'s to add
+        Kind::Image => IMAGE_CAPTION,
     }
 }
 
@@ -1950,6 +2100,8 @@ struct SheetLine {
     cursor: Option<usize>,
     caret: State<Caret>,
     touched: State<u64>,
+    /// The picture's height, on a picture's line.
+    picture: f32,
     /// A code line of a block too wide for the sheet.
     sideways: Option<Sideways>,
     code_x: State<std::collections::HashMap<usize, f32>>,
@@ -2339,6 +2491,16 @@ impl Component for SheetLine {
                     )));
                     return;
                 }
+                // ⇧ on a link opens its address, and the caret and what is
+                // selected stay as they were. ⚠️ not on a folded table row:
+                // its cells are drawn over the text, not where it is
+                if crate::app::shift_held()
+                    && (revealed || kind != Kind::Table)
+                    && let Some(url) = url_under(&holder.read(), e.element_location, &follow_text)
+                {
+                    Platform::get().open_url(url);
+                    return;
+                }
                 editable.process_event(EditableEvent::Down {
                     location: e.element_location,
                     editor_line: EditorLine::Paragraph(index),
@@ -2429,9 +2591,9 @@ impl Component for SheetLine {
             )
             .spans_iter(spans.into_iter());
         // chips, washes and dashed underlines go behind the text. A code
-        // line of a wide block is laid out at all its block scrolls, and
-        // slid by the block's offset: a press maps on the slid layout, so
-        // it lands on the character under the pointer
+        // line or table row of a wide block is laid out at all its block
+        // scrolls, and slid by the block's offset: a press maps on the slid
+        // layout, so it lands on the character under the pointer
         let sideways = self.sideways;
         let para = rect()
             .width(sideways.map_or(Size::fill(), |s| Size::px(s.width)))
@@ -2441,8 +2603,51 @@ impl Component for SheetLine {
             .background(rich::painter(holder.read().clone(), decos))
             .child(para);
 
-        // the rows around the line: what makes a line look like its block
-        let row = rect().width(Size::fill());
+        // the rows around the line: what makes a line look like its block.
+        // A wide block's rows take the wheel's sideways turns, and show its
+        // bar while the pointer is over them
+        let mut code_x = self.code_x;
+        let mut hover = self.code_hover;
+        let row = rect().width(Size::fill()).maybe(sideways.is_some(), |row| {
+            row.on_pointer_move(move |_| {
+                hover.set_if_modified(sideways.map(|s| s.block));
+            })
+            .on_pointer_leave(move |_| hover.set_if_modified(None))
+            .on_wheel(move |e: Event<WheelEventData>| {
+                let Some(s) = sideways else { return };
+                let shift = crate::app::shift_held();
+                let d = sideways_delta(e.delta_x, e.delta_y, shift);
+                let off = code_x.peek().get(&s.block).copied().unwrap_or(0.);
+                let to = (off.min(s.max) - d).clamp(0., s.max);
+                if to != off {
+                    code_x.write().insert(s.block, to);
+                }
+                // ⇧ makes it sideways: the sheet must not read
+                // it as its own (it swaps it back to vertical)
+                if shift {
+                    e.stop_propagation();
+                }
+            })
+        });
+        // a thin bar under the block's last row, while the pointer is over
+        // it: where the window sits in all the block scrolls
+        let bar = |last: bool| {
+            sideways.filter(|s| last && s.hovered).map(|s| {
+                let w = s.width - s.max;
+                rect()
+                    .position(Position::new_absolute().left(0.).bottom(2.))
+                    .layer(Layer::Relative(1))
+                    .width(Size::px(w))
+                    .child(
+                        rect()
+                            .margin((0., 0., 0., s.offset * w / s.width))
+                            .width(Size::px(w * w / s.width))
+                            .height(Size::px(3.))
+                            .corner_radius(1.5)
+                            .background(c().border_strong),
+                    )
+            })
+        };
         match kind {
             Kind::Heading(l) => row
                 .padding((
@@ -2561,47 +2766,7 @@ impl Component for SheetLine {
                 } else {
                     String::new()
                 };
-                let mut code_x = self.code_x;
-                let mut hover = self.code_hover;
-                // a thin bar under the block, while the pointer is over it:
-                // where the window sits in all the block scrolls
-                let bar = sideways.filter(|s| last && s.hovered).map(|s| {
-                    let w = s.width - s.max;
-                    rect()
-                        .position(Position::new_absolute().left(0.).bottom(2.))
-                        .layer(Layer::Relative(1))
-                        .width(Size::px(w))
-                        .child(
-                            rect()
-                                .margin((0., 0., 0., s.offset * w / s.width))
-                                .width(Size::px(w * w / s.width))
-                                .height(Size::px(3.))
-                                .corner_radius(1.5)
-                                .background(c().border_strong),
-                        )
-                });
                 row.background(c().surface_inset)
-                    .maybe(sideways.is_some(), |row| {
-                        row.on_pointer_move(move |_| {
-                            hover.set_if_modified(sideways.map(|s| s.block));
-                        })
-                        .on_pointer_leave(move |_| hover.set_if_modified(None))
-                        .on_wheel(move |e: Event<WheelEventData>| {
-                            let Some(s) = sideways else { return };
-                            let shift = crate::app::shift_held();
-                            let d = sideways_delta(e.delta_x, e.delta_y, shift);
-                            let off = code_x.peek().get(&s.block).copied().unwrap_or(0.);
-                            let to = (off.min(s.max) - d).clamp(0., s.max);
-                            if to != off {
-                                code_x.write().insert(s.block, to);
-                            }
-                            // ⇧ makes it sideways: the sheet must not read
-                            // it as its own (it swaps it back to vertical)
-                            if shift {
-                                e.stop_propagation();
-                            }
-                        })
-                    })
                     .border(Border::new().fill(c().border_subtle).width(sides))
                     .corner_radius({
                         let (t, b) = (if first { r } else { 0. }, if last { r } else { 0. });
@@ -2615,7 +2780,7 @@ impl Component for SheetLine {
                     })))
                     .overflow(Overflow::Clip)
                     .child(para)
-                    .maybe_child(bar)
+                    .maybe_child(bar(last))
                     .maybe_child((!lang.is_empty()).then(|| {
                         label()
                             .position(Position::new_absolute().right(10.).top(2.))
@@ -2686,10 +2851,16 @@ impl Component for SheetLine {
                     // ⚠️ an absolute child still gives its height to the row's
                     // flow content ("fill" came out 3px), and it starts inside
                     // the 4px top padding: size it to the row and lift it by the
-                    // padding so the cells centre in the whole row
+                    // padding so the cells centre in the whole row. A wide
+                    // table's cells are laid out at all it scrolls, and slid
+                    // with its text
                     rect()
-                        .position(Position::new_absolute().left(0.).top(-4.))
-                        .width(Size::fill())
+                        .position(
+                            Position::new_absolute()
+                                .left(-sideways.map_or(0., |s| s.offset))
+                                .top(-4.),
+                        )
+                        .width(sideways.map_or(Size::fill(), |s| Size::px(s.width)))
                         .height(Size::px(TABLE_ROW))
                         .horizontal()
                         .content(Content::Flex)
@@ -2699,7 +2870,7 @@ impl Component for SheetLine {
                                 .width(Size::flex((*w + 2) as f32))
                                 .height(Size::fill())
                                 .main_align(Alignment::Center)
-                                .padding((0., 10.))
+                                .padding((0., TABLE_PAD))
                                 .child(
                                     label()
                                         .width(Size::fill())
@@ -2721,6 +2892,25 @@ impl Component for SheetLine {
                                 .into_element()
                         }))
                 });
+                // cut by the window's right edge: the row says so there
+                let more = sideways
+                    .filter(|s| row_ink(&t, &line, revealed, s.width) > s.offset + s.width - s.max)
+                    .map(|_| {
+                        rect()
+                            // from the row's edge, past its padding, and over
+                            // the cells, which sit a layer up of their own
+                            .position(Position::new_absolute().right(1. - TABLE_PAD).top(-3.))
+                            .layer(Layer::Relative(10))
+                            .height(Size::px(TABLE_ROW - 2.))
+                            .padding((0., 4.))
+                            .main_align(Alignment::Center)
+                            .background(if t.header {
+                                c().surface_inset
+                            } else {
+                                c().surface_panel
+                            })
+                            .child(label().text("…").font_size(12.).color(c().text_muted))
+                    });
                 row.height(Size::px(TABLE_ROW))
                     .background(if t.header {
                         c().surface_inset
@@ -2739,10 +2929,12 @@ impl Component for SheetLine {
                         (false, true) => (0., 0., r, r),
                         _ => (0., 0., 0., 0.),
                     })
-                    .padding((4., 10., 0., 10.))
+                    .padding((4., TABLE_PAD, 0., TABLE_PAD))
                     .overflow(Overflow::Clip)
                     .child(para)
                     .maybe_child(cells)
+                    .maybe_child(more)
+                    .maybe_child(bar(t.last))
             }
             Kind::TableRule if !revealed => row
                 .height(Size::px(1.))
@@ -2756,7 +2948,8 @@ impl Component for SheetLine {
                     right: 1.,
                     ..Default::default()
                 }))
-                .padding((4., 10., 0., 10.))
+                .padding((4., TABLE_PAD, 0., TABLE_PAD))
+                .overflow(Overflow::Clip)
                 .child(para),
             Kind::Image => {
                 let (_, src) = synapso_core::doc::image_line(line.trim()).unwrap_or_default();
@@ -2764,7 +2957,7 @@ impl Component for SheetLine {
                 let picture = if path.exists() {
                     ImageViewer::new(path)
                         .width(Size::fill())
-                        .height(Size::px(IMAGE_H))
+                        .height(Size::px(self.picture))
                         .aspect_ratio(AspectRatio::Min)
                         .into_element()
                 } else {
@@ -2787,7 +2980,7 @@ impl Component for SheetLine {
                     });
                     rect()
                         .width(Size::fill())
-                        .height(Size::px(IMAGE_H))
+                        .height(Size::px(self.picture))
                         .center()
                         .background(hatch)
                         .border(Border::new().fill(c().border_subtle).width(1.))
@@ -2832,6 +3025,17 @@ fn checkbox(done: bool, on_press: impl FnMut(Event<PressEventData>) + 'static) -
         )
         .on_press(on_press)
         .maybe_child(done.then(|| label().text("✓").font_size(9.).color(c().accent)))
+}
+
+/// The web address of the link under a press on `line`, as it is laid out.
+fn url_under(holder: &ParagraphHolder, at: CursorPoint, line: &str) -> Option<String> {
+    use freya::elements::paragraph::ParagraphCursorExt;
+    let at = holder.visible_location(at);
+    let held = holder.0.borrow();
+    let held = held.as_ref()?;
+    let s = held.scale_factor;
+    let col = held.paragraph.cursor_index_at_point((at.x * s, at.y * s));
+    synapso_core::inline::url_at(line, byte_at(line, col)).map(str::to_string)
 }
 
 /// UTF-16 code units → byte offset in `text`.
@@ -3306,8 +3510,42 @@ fn follow(app: App, target: &str) {
     }
 }
 
-/// A picture line's height on the sheet.
+/// The tallest a picture is drawn on the sheet, and the room its caption
+/// takes under it.
 const IMAGE_H: f32 = 180.;
+const IMAGE_CAPTION: f32 = 22.;
+
+/// How tall a picture line draws its picture in `width`: as tall as filling
+/// the width makes it, up to `IMAGE_H`. A thin strip in a row of the full
+/// height left the rest of it blank.
+fn picture_height(path: &std::path::Path, width: f32) -> f32 {
+    type Sizes = std::collections::HashMap<std::path::PathBuf, (vault::Stamp, Option<(f32, f32)>)>;
+    thread_local! {
+        /// By the file's stamp: one pasted, or replaced, a moment ago counts.
+        static SIZES: std::cell::RefCell<Sizes> = std::cell::RefCell::default();
+    }
+    let stamp = vault::stamp(path);
+    let size = SIZES.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some((at, size)) = s.get(path)
+            && *at == stamp
+        {
+            return *size;
+        }
+        let size = std::fs::read(path).ok().and_then(|bytes| {
+            // reads the header: the pixels are only decoded to be drawn
+            use freya_engine::prelude::{SkData, SkImage};
+            let image = SkImage::from_encoded(SkData::new_copy(&bytes))?;
+            Some((image.width() as f32, image.height() as f32))
+        });
+        s.insert(path.to_path_buf(), (stamp, size));
+        size
+    });
+    match size {
+        Some((w, h)) if w > 0. => (width * h / w).clamp(1., IMAGE_H),
+        _ => IMAGE_H,
+    }
+}
 
 /// `12. ` → the bytes of its marker, number and dot and space.
 fn ordered_marker(t: &str) -> Option<usize> {
@@ -3832,11 +4070,23 @@ pub(crate) mod find_tests {
     /// `text` as `a.md` in a vault of its own, open in a note pane, in the
     /// app's own font (the code rows' arithmetic counts its advance).
     fn pane(tag: &str, text: &str) -> (TestingRunner, App, std::path::PathBuf) {
+        pane_with(tag, text, &[])
+    }
+
+    /// [`pane`], with the files the note points at beside it from the start.
+    fn pane_with(
+        tag: &str,
+        text: &str,
+        files: &[(&str, &[u8])],
+    ) -> (TestingRunner, App, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("synapso-find-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("a.md");
         std::fs::write(&file, text).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
         let held = Rc::new(Cell::new(None::<App>));
         let (mut r, _) = TestingRunner::new(
             {
@@ -4082,6 +4332,398 @@ pub(crate) mod find_tests {
         settle(&mut r);
         let (after, _) = laid_out(&r, "short");
         assert_eq!(after, before);
+    }
+
+    /// Where the label that shows exactly `text` is laid out: a folded
+    /// table's cell.
+    fn label_at(r: &TestingRunner, text: &str) -> Area {
+        r.find(|node, el| {
+            let l = Label::try_downcast(el)?;
+            (l.text == text).then(|| node.layout().area)
+        })
+        .unwrap_or_else(|| panic!("no label shows {text:?}"))
+    }
+
+    /// A table whose body row holds a cell of 299 columns (the long code
+    /// line, trimmed as a cell is): the cell, the raw row, the note.
+    fn long_table() -> (String, String, String) {
+        let long = "012345678 ".repeat(30).trim_end().to_string();
+        let row = format!("| k | {long} |");
+        let note = format!("intro\n| col | text |\n|---|---|\n{row}\nafter");
+        (long, row, note)
+    }
+
+    #[test]
+    fn the_caret_stays_in_view_on_a_long_table_row() {
+        let (_, row, note) = long_table();
+        let (mut r, app, _file) = pane("table-caret", &note);
+        // onto the long row, then its end
+        for _ in 0..3 {
+            key(
+                &mut r,
+                Key::Named(NamedKey::ArrowDown),
+                Code::ArrowDown,
+                NONE,
+            );
+        }
+        cmd_arrow(&mut r, NamedKey::ArrowRight);
+        let n = row.chars().count();
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (3, n));
+        let (area, w) = laid_out(&r, &row);
+        let caret_x = area.min_x() + w;
+        assert!(
+            caret_x > PAD_LEFT && caret_x < 1200. - PAD_RIGHT,
+            "the caret at the row's end is on screen: x {caret_x}"
+        );
+        // ⌘← brings the start back, with the rest of the table
+        cmd_arrow(&mut r, NamedKey::ArrowLeft);
+        let (area, _) = laid_out(&r, &row);
+        let (header, _) = laid_out(&r, "| col | text |");
+        assert_eq!(area.min_x(), header.min_x(), "the table moves as one");
+        assert!(area.min_x() > PAD_LEFT, "column 0 is on screen again");
+    }
+
+    /// Whether `text` is laid out at all: the sheet builds only the lines on
+    /// screen.
+    fn on_screen(r: &TestingRunner, text: &str) -> bool {
+        r.find(|_, el| {
+            let p = Paragraph::try_downcast(el)?;
+            let joined: String = p.spans.iter().map(|s| s.text.as_ref()).collect();
+            (joined == text).then_some(())
+        })
+        .is_some()
+    }
+
+    fn labels(r: &TestingRunner, text: &str) -> usize {
+        r.find_many(|_, el| (Label::try_downcast(el)?.text == text).then_some(()))
+            .len()
+    }
+
+    #[test]
+    fn typing_past_the_edge_of_a_table_row_keeps_the_caret_in_view() {
+        let (mut r, app, _file) = pane("table-type", "| a | b |\n|---|---|\n| ");
+        for _ in 0..2 {
+            key(
+                &mut r,
+                Key::Named(NamedKey::ArrowDown),
+                Code::ArrowDown,
+                NONE,
+            );
+        }
+        cmd_arrow(&mut r, NamedKey::ArrowRight);
+        let typed = "asdas dkjhaks ".repeat(20);
+        type_text(&mut r, &typed);
+        assert_eq!(app.caret.peek().col, 2 + typed.len());
+        let (area, _) = laid_out(&r, &format!("| {typed}"));
+        let caret_x = area.min_x() + (2 + typed.len()) as f32 * advance(12.);
+        assert!(
+            caret_x > PAD_LEFT && caret_x < 1200. - PAD_RIGHT,
+            "the caret is on screen: x {caret_x}"
+        );
+    }
+
+    /// A row cut by the sheet's edge says so, until it is scrolled to its end.
+    #[test]
+    fn a_table_row_with_more_to_the_right_ends_in_an_ellipsis() {
+        let (long, _, note) = long_table();
+        let (mut r, _app, _file) = pane("table-more", &note);
+        assert_eq!(labels(&r, "…"), 1, "the long row, and not the short header");
+        let y = label_at(&r, &long).center().y;
+        r.scroll((300., f64::from(y)), (-20_000., 0.));
+        settle(&mut r);
+        assert_eq!(labels(&r, "…"), 0, "nothing more to the right");
+        // and a table that fits never shows one
+        let (r, ..) = pane("table-no-more", "| a | b |\n|---|---|\n| c | d |");
+        assert_eq!(labels(&r, "…"), 0);
+    }
+
+    /// A `w` x `h` white PNG.
+    fn png(w: i32, h: i32) -> Vec<u8> {
+        use freya_engine::prelude as sk;
+        let mut surface = sk::raster_n32_premul((w, h)).unwrap();
+        surface.canvas().clear(sk::Color::WHITE);
+        surface
+            .image_snapshot()
+            .encode(None, sk::EncodedImageFormat::PNG, None)
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_thin_picture_takes_its_own_height_and_not_a_tall_ones() {
+        let y_after = |tag: &str, picture: Vec<u8>| {
+            let note = "first\n![](p.png)\nlast";
+            let (r, ..) = pane_with(tag, note, &[("p.png", &picture)]);
+            laid_out(&r, "last").0.min_y() - laid_out(&r, "first").0.max_y()
+        };
+        // the sheet is 1200 wide less its pads: a 1130x20 strip draws 20 tall
+        let strip = y_after("strip", png(1130, 20));
+        assert!(strip < 20. + 22. + 8., "a strip's row is {strip} tall");
+        // a tall picture still stops at the row's own height
+        let tall = y_after("tall", png(400, 900));
+        assert!(
+            (IMAGE_H..IMAGE_H + 30.).contains(&tall),
+            "a tall picture's row is {tall} tall"
+        );
+    }
+
+    #[test]
+    fn page_down_and_up_scroll_the_note_and_leave_the_caret() {
+        let note: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let (mut r, app, _file) = pane("pages", &note);
+        let last_of = |r: &TestingRunner| (0..200).rfind(|i| on_screen(r, &format!("line {i}")));
+        assert!(on_screen(&r, "line 0") && !on_screen(&r, "line 70"));
+        let bottom = last_of(&r).unwrap();
+        let page = |r: &mut TestingRunner, k, code| key(r, Key::Named(k), code, NONE);
+        page(&mut r, NamedKey::PageDown, Code::PageDown);
+        assert!(
+            on_screen(&r, &format!("line {}", bottom - 1)),
+            "the page before's last lines are still in view"
+        );
+        page(&mut r, NamedKey::PageDown, Code::PageDown);
+        assert!(on_screen(&r, "line 70"), "two pages down");
+        assert!(!on_screen(&r, "line 0"));
+        assert_eq!(app.caret.peek().row, 0, "only the view moved");
+        for _ in 0..3 {
+            page(&mut r, NamedKey::PageUp, Code::PageUp);
+        }
+        assert!(on_screen(&r, "line 0"), "and back, stopping at the top");
+        // the end of the note is as far as it goes
+        for _ in 0..40 {
+            page(&mut r, NamedKey::PageDown, Code::PageDown);
+        }
+        assert!(on_screen(&r, "line 199"));
+    }
+
+    /// The addresses the pane asks the system to open, from here on.
+    fn opened(r: &TestingRunner) -> Rc<std::cell::RefCell<Vec<String>>> {
+        let urls = Rc::new(std::cell::RefCell::new(vec![]));
+        let window = r.run_in(|| Platform::get().current_window());
+        let platform = Platform::new({
+            let urls = urls.clone();
+            move |event| {
+                if let GlobalUserEvent::OpenUrl(url) = event {
+                    urls.borrow_mut().push(url);
+                }
+            }
+        });
+        platform.register_window(window);
+        GlobalContexts::get().insert_context(platform);
+        urls
+    }
+
+    #[test]
+    fn shift_click_on_a_link_opens_it_and_leaves_the_caret() {
+        let text = "top\n[third, [Benway](https://b.com/x), rival] then https://e.org/y. end";
+        let (mut r, app, _file) = pane("open-url", text);
+        let urls = opened(&r);
+        let shown = "[third, [Benway](https://b.com/x), rival] then https://e.org/y. end";
+        let (area, _) = laid_out(&r, shown);
+        let shift = |down: bool| {
+            let e = KeyboardEventData {
+                key: Key::Named(NamedKey::Shift),
+                code: Code::ShiftLeft,
+                modifiers: if down { Modifiers::SHIFT } else { NONE },
+            };
+            crate::app::set_mods(&e, down);
+        };
+        // on the folded line the link's own syntax takes no room
+        let at = |folded: &str| {
+            let col = "[third, Benway, rival] then https://e.org/y. end"
+                .find(folded)
+                .unwrap();
+            let x = area.min_x() + (col as f32 + 2.5) * advance(TEXT_BASE);
+            (f64::from(x), f64::from(area.center().y))
+        };
+        shift(true);
+        r.click_cursor(at("Benway"));
+        settle(&mut r);
+        assert_eq!(*urls.borrow(), ["https://b.com/x"]);
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (0, 0));
+        r.click_cursor(at("https://e.org"));
+        settle(&mut r);
+        assert_eq!(urls.borrow().last().unwrap(), "https://e.org/y");
+        // ⇧ on plain words still selects up to them, and opens nothing
+        r.click_cursor(at("rival"));
+        settle(&mut r);
+        shift(false);
+        assert_eq!(urls.borrow().len(), 2);
+        assert_eq!(app.caret.peek().row, 1);
+        // and a plain click on a link is only a click
+        r.click_cursor(at("Benway"));
+        settle(&mut r);
+        assert_eq!(urls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_name_being_typed_keeps_its_extension_beside_it() {
+        let (mut r, app, _file) = pane("name-ext", "x");
+        r.run_in(|| {
+            let mut naming = app.naming;
+            naming.set(Some("a.md".into()));
+        });
+        settle(&mut r);
+        let gap = |r: &TestingRunner, name: &str| {
+            let (field, w) = laid_out(r, name);
+            label_at(r, ".md").min_x() - (field.min_x() + w)
+        };
+        let short = gap(&r, "a");
+        assert!((0. ..8.).contains(&short), "`.md` is {short} away");
+        type_text(&mut r, "a-longer-name");
+        let long = gap(&r, "a-longer-name");
+        assert!((0. ..8.).contains(&long), "`.md` is {long} away");
+    }
+
+    #[test]
+    fn a_sideways_swipe_scrolls_the_whole_table_and_clicks_still_land() {
+        let (_, row, note) = long_table();
+        let (mut r, app, _file) = pane("table-swipe", &note);
+        // the caret on the long row, which shows it as typed: a press maps
+        // on that text (a folded row's cells are labels over it)
+        for _ in 0..3 {
+            key(
+                &mut r,
+                Key::Named(NamedKey::ArrowDown),
+                Code::ArrowDown,
+                NONE,
+            );
+        }
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (3, 0));
+        let (start, _) = laid_out(&r, &row);
+        let (header0, _) = laid_out(&r, "| col | text |");
+        let (rule0, _) = laid_out(&r, "|---|---|");
+        let cell0 = label_at(&r, "text");
+        let y = start.center().y;
+        r.scroll(((start.min_x() + 100.) as f64, y as f64), (-200., 0.));
+        settle(&mut r);
+        let (moved, _) = laid_out(&r, &row);
+        assert_eq!(moved.min_x(), start.min_x() - 200.);
+        let (header, _) = laid_out(&r, "| col | text |");
+        let (rule, _) = laid_out(&r, "|---|---|");
+        assert_eq!(
+            header.min_x(),
+            header0.min_x() - 200.,
+            "its rows move together"
+        );
+        assert_eq!(rule.min_x(), rule0.min_x() - 200.);
+        assert_eq!(
+            label_at(&r, "text").min_x(),
+            cell0.min_x() - 200.,
+            "and so do its folded cells"
+        );
+        // a click on what is now under the pointer: column 50 of the row
+        let at = start.min_x() + 50. * advance(12.) + 1. - 200.;
+        r.click_cursor((at as f64, y as f64));
+        settle(&mut r);
+        assert_eq!((app.caret.peek().row, app.caret.peek().col), (3, 50));
+        // the outer sheet did not scroll down for a sideways swipe
+        assert_eq!(moved.min_y(), start.min_y());
+    }
+
+    #[test]
+    fn a_table_that_fits_does_not_move() {
+        let (mut r, _app, _file) = pane(
+            "table-fits",
+            "intro\n| a | b |\n|---|---|\n| c | d |\nafter",
+        );
+        let (before, _) = laid_out(&r, "| c | d |");
+        let (c0, d0) = (label_at(&r, "c"), label_at(&r, "d"));
+        // its folded columns still fill the sheet: the last cell ends a
+        // cell's and a row's padding inside it
+        assert_eq!(d0.max_x(), 1200. - PAD_RIGHT - 20., "{d0:?}");
+        r.scroll(
+            ((before.min_x() + 10.) as f64, before.center().y as f64),
+            (-200., 0.),
+        );
+        settle(&mut r);
+        let (after, _) = laid_out(&r, "| c | d |");
+        assert_eq!(after, before);
+        assert_eq!((label_at(&r, "c"), label_at(&r, "d")), (c0, d0));
+    }
+
+    #[test]
+    fn a_long_folded_cell_is_not_cut_when_its_table_scrolls() {
+        let (long, _, note) = long_table();
+        let (r, app, _file) = pane("table-cell", &note);
+        assert_eq!(app.caret.peek().row, 0, "the table is folded");
+        let need = |text: &str| cells(text) as f32 * advance(12.);
+        let cell = label_at(&r, &long);
+        assert!(
+            cell.width() >= need(&long),
+            "the long cell has all its width: {} of {}",
+            cell.width(),
+            need(&long)
+        );
+        // the narrow column is not squeezed out by it
+        assert!(label_at(&r, "k").width() >= need("k"));
+        assert!(label_at(&r, "col").width() >= need("col"));
+    }
+
+    #[test]
+    fn fences_and_tables_scroll_apart() {
+        let (code, _) = long_code();
+        let (_, row, table) = long_table();
+        let note = format!("```\n{code}\n```\n{table}");
+        let (mut r, _app, _file) = pane("table-fence", &note);
+        let (code0, _) = laid_out(&r, &code);
+        let (row0, _) = laid_out(&r, &row);
+        r.scroll(
+            ((row0.min_x() + 100.) as f64, row0.center().y as f64),
+            (-200., 0.),
+        );
+        settle(&mut r);
+        assert_eq!(laid_out(&r, &row).0.min_x(), row0.min_x() - 200.);
+        assert_eq!(laid_out(&r, &code).0, code0, "the fence stays put");
+        r.scroll(
+            ((code0.min_x() + 100.) as f64, code0.center().y as f64),
+            (-100., 0.),
+        );
+        settle(&mut r);
+        assert_eq!(laid_out(&r, &code).0.min_x(), code0.min_x() - 100.);
+        assert_eq!(
+            laid_out(&r, &row).0.min_x(),
+            row0.min_x() - 200.,
+            "the table keeps its own offset"
+        );
+    }
+
+    #[test]
+    fn table_scroll_arithmetic() {
+        use Kind::*;
+        // fences and tables count in one sequence; a blank line ends a table
+        assert_eq!(
+            sideways_blocks(&[
+                Para, FenceOpen, Code, FenceClose, Table, TableRule, Table, Blank, Table, Table,
+                FenceOpen, FenceClose,
+            ]),
+            vec![
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                Some(2),
+                Some(2),
+                Some(3),
+                Some(3),
+            ]
+        );
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        // columns share the row by widest cell + 2: the one with the least
+        // room per share sets the width, its text plus a cell's padding
+        let w = folded_width(&["| a | bb |", "|---|---|", "| ccc | d |"]);
+        assert!(near(w, (2. * advance(12.) + 20.) * 9. / 4.), "{w}");
+        assert!(w * 5. / 9. >= 3. * advance(12.) + 20.);
+        // an empty column has nothing to cut; wide characters count two
+        assert!(near(
+            folded_width(&["| | x |", "| | y |"]),
+            (advance(12.) + 20.) * 5. / 3.
+        ));
+        assert!(near(folded_width(&["| 日本 |"]), 4. * advance(12.) + 20.));
     }
 
     /// Two notes, `a.md` open, the pane showing whichever `app.note` names
@@ -4345,6 +4987,38 @@ pub(crate) mod find_tests {
         let caret = (app.caret.peek().row, app.caret.peek().col);
         r.release_cursor(end);
         assert_eq!(caret, (1, 11), "the caret is where the drag is");
+    }
+
+    /// ⌘C in a note leaves what the board's ⌘V needs to quote it: the note,
+    /// the words, and whether they were all of it (`last_copy`). ⚠️ with no
+    /// system clipboard: the note's own copy would overwrite whatever the
+    /// person running the tests had copied.
+    #[test]
+    fn a_copy_in_the_note_remembers_the_note_and_the_words() {
+        let text = "# Auth\n\nthe token rotates";
+        let (mut r, _app, _file) = pane("copy", text);
+        r.run_in(|| {
+            GlobalContexts::get().insert_context(freya::clipboard::Clipboard::create(None));
+        });
+        let cmd = Modifiers::ctrl_or_meta();
+        for _ in 0..6 {
+            key(
+                &mut r,
+                Key::Named(NamedKey::ArrowRight),
+                Code::ArrowRight,
+                Modifiers::SHIFT,
+            );
+        }
+        key(&mut r, Key::Character("c".into()), Code::KeyC, cmd);
+        assert_eq!(last_copy(), Some(("a.md".into(), "# Auth".into(), false)));
+
+        key(&mut r, Key::Character("a".into()), Code::KeyA, cmd);
+        key(&mut r, Key::Character("c".into()), Code::KeyC, cmd);
+        assert_eq!(last_copy(), Some(("a.md".into(), text.into(), true)));
+
+        // cut words left the note: a quote of them would be stale on landing
+        key(&mut r, Key::Character("x".into()), Code::KeyX, cmd);
+        assert_eq!(last_copy(), None, "a cut is not a copy to quote");
     }
 
     /// The keys the fork's editor learned in its wave 1 (webergnr/freya
